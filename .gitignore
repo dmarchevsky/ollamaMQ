@@ -19,3 +19,5 @@ logs*/
 *.tgz
 config-backup*/
 ollamamq-config-*/
+# OpenSpec changes live in .dev-flow/<slug>/plan/ (dev-flow stages them here only to run the CLI)
+openspec/changes/

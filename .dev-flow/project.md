@@ -14,6 +14,10 @@ protect config :: live backend credentials (untracked, real keys) — never echo
 
 ## plan
 
+```flow
+specs = openspec
+```
+
 - [ ] (ui) rendered mockups attached for every changed screen
 
 ## implement
