@@ -3,6 +3,19 @@
 All notable changes to this fork of [ollamaMQ](https://github.com/Chleba/ollamaMQ)
 since upstream `v0.5.0`.
 
+## Unreleased
+
+### Added
+
+- **OpenSpec baseline (documentation only, no runtime change)**: `openspec/specs/` now
+  describes the core proxy's current behavior as 30 verified requirements across four
+  capabilities — `request-api` (routes, proxy-key auth, aggregated listings, admin model
+  control), `queue-scheduling` (per-client queues, fair-share, priority, caps, cache-aware
+  ordering, compaction recognition), `routing-stickiness` (model-aware eligibility,
+  load-aware selection, session affinity, decision-model isolation) and `backends-config`
+  (`appconf.yaml` shape and precedence, backend entries, `models:` load-and-pin, aliases).
+  Each requirement was proven against the existing code and tests.
+
 ## v0.31.0 — 2026-11-20
 
 ### Added
