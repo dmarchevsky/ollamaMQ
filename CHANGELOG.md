@@ -8,13 +8,20 @@ since upstream `v0.5.0`.
 ### Added
 
 - **OpenSpec baseline (documentation only, no runtime change)**: `openspec/specs/` now
-  describes the core proxy's current behavior as 30 verified requirements across four
-  capabilities — `request-api` (routes, proxy-key auth, aggregated listings, admin model
-  control), `queue-scheduling` (per-client queues, fair-share, priority, caps, cache-aware
-  ordering, compaction recognition), `routing-stickiness` (model-aware eligibility,
-  load-aware selection, session affinity, decision-model isolation) and `backends-config`
-  (`appconf.yaml` shape and precedence, backend entries, `models:` load-and-pin, aliases).
-  Each requirement was proven against the existing code and tests.
+  describes the system's current behavior as 65 verified requirements across ten
+  capabilities — core proxy: `request-api` (routes, proxy-key auth, aggregated listings,
+  admin model control), `queue-scheduling` (per-client queues, fair-share, priority, caps,
+  cache-aware ordering, compaction recognition), `routing-stickiness` (model-aware
+  eligibility, load-aware selection, session affinity, decision-model isolation) and
+  `backends-config` (`appconf.yaml` shape and precedence, backend entries, `models:`
+  load-and-pin, aliases); access & observability: `clients-auth` (client keys, identity
+  rules, blocking, the `clients.yaml` store), `request-log` (per-conversation delta files,
+  capture opt-outs, flush and retention), `metrics` (Prometheus endpoint and token guard,
+  label caps, usage accounting, cache-waste reporting) and `web-dashboard` (sign-in gating,
+  the live Settings/Backends editors, model filtering, the journaled Logs window);
+  enrichment: `review` (quiet-backend discipline, auto-review rules, verdict badges) and
+  `security-audit` (mark-only flags, chain confirmation, stream reconstruction, bounded
+  model layer). Every requirement was proven against the existing code and tests.
 
 ## v0.31.0 — 2026-11-20
 
