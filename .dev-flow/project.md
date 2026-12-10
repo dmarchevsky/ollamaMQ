@@ -12,6 +12,50 @@ defaultBranch = master
 protect config :: live backend credentials (untracked, real keys) — never echo or edit them without the operator
 ```
 
+```flow-jira
+site = dmarchevsky.atlassian.net
+cloudId = dcb9e8c8-b86a-4826-a000-acea77076734
+project = OLM
+issueTypes = Bug, Task, Feature, Issue, PR, Story
+status.Bug.plan = Plan, To Do
+status.Bug.implement = Implement
+status.Bug.pre-release = Verify
+status.Bug.release = Release
+status.Bug.done = Done
+status.Bug.dropped = Dropped
+status.Task.plan = Plan, To Do
+status.Task.implement = Implement
+status.Task.pre-release = Verify
+status.Task.release = Release
+status.Task.done = Done
+status.Task.dropped = Dropped
+status.Feature.plan = Plan, To Do
+status.Feature.implement = Implement
+status.Feature.pre-release = Verify
+status.Feature.release = Release
+status.Feature.done = Done
+status.Feature.dropped = Dropped
+status.Issue.plan = Plan, To Do
+status.Issue.implement = Implement
+status.Issue.pre-release = Verify
+status.Issue.release = Release
+status.Issue.done = Done
+status.Issue.dropped = Dropped
+status.PR.plan = Plan, To Do
+status.PR.implement = Implement
+status.PR.pre-release = Verify
+status.PR.release = Release
+status.PR.done = Done
+status.PR.dropped = Dropped
+status.Story.plan = Plan, To Do
+status.Story.implement = Implement
+status.Story.pre-release = Verify
+status.Story.release = Release
+status.Story.done = Done
+status.Story.dropped = Dropped
+answerers = 557058:1361862d-a99f-4253-85e3-cc326f703ee4
+```
+
 ## plan
 
 ```flow
