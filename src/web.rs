@@ -1230,8 +1230,8 @@ async fn get_conv_contents(
 // ------------------------------------------------------- users & blocking
 
 /// Operator pin of a session's priority, by the six-hex tag the UI shows:
-/// `{"level": "normal" | "high" | "top"}`. A pin outranks whatever the client
-/// claims, including pinning a session down at `normal`. See
+/// `{"level": "low" | "normal" | "high" | "top"}`. A pin outranks whatever the
+/// client claims, including pinning a session down at `normal`. See
 /// [`AppState::pin_session`].
 async fn session_priority(
     State(state): State<Arc<AppState>>,
@@ -1243,7 +1243,10 @@ async fn session_priority(
         .and_then(|v| v.as_str())
         .and_then(crate::dispatcher::Priority::from_name)
         .ok_or_else(|| {
-            ApiError::new(StatusCode::BAD_REQUEST, "level must be normal, high or top")
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "level must be low, normal, high or top",
+            )
         })?;
     // A pin is keyed by the tag, so it can always be set: the conversation may
     // be mid-first-request, where nothing about it is resolvable yet.

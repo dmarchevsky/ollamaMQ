@@ -878,11 +878,12 @@ pub async fn get_overview(
     let online: Vec<_> = backends.iter().filter(|b| b.online).collect();
     // Conversations running or waiting above `normal`, counted once each (by
     // session tag, or by client when the request carries no session): the
-    // status line's "N priority" counter.
+    // status line's "N priority" counter. `low` is deliberately not counted —
+    // scheduled work deferred to free capacity is the opposite of priority.
     let priority_sessions = {
         let mut conv: std::collections::HashSet<String> = Default::default();
         for r in &runs {
-            if r.priority != "normal" {
+            if matches!(r.priority, "high" | "top") {
                 conv.insert(
                     r.session
                         .clone()
@@ -891,7 +892,7 @@ pub async fn get_overview(
             }
         }
         for w in &queue {
-            if w.priority != "normal" {
+            if matches!(w.priority, "high" | "top") {
                 conv.insert(
                     w.session
                         .clone()
