@@ -5897,6 +5897,74 @@ mod tests {
         assert!(!backend_has_capacity(&b, Some("m"), 5, 1)); // global cap binds first
     }
 
+    /// The wiring proof for the `low` tier: with the only routable work
+    /// waiting in the low tier while a normal-fronted client waits on work no
+    /// backend can route, the scheduled task still dispatches — free capacity
+    /// is taken, and the normal task (whose fail-fast cannot fire before its
+    /// 1 s `stuck_timeout`) is still waiting when it does.
+    #[tokio::test]
+    async fn low_task_runs_when_the_normal_front_cannot_route() {
+        let (url, calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None);
+
+        let mk = |model: &str, prio: Priority, responder: mpsc::Sender<ResponsePart>| Task {
+            kind: None,
+            link: None,
+            method: Method::POST,
+            queue_ms: crate::convlog::now_unix_millis(),
+            conv_key: format!("{model}·1"),
+            tools: vec![],
+            path: "/api/chat".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
+            responder,
+            requested_model: Some(model.to_string()),
+            stuck_warned: false,
+            cache_passes: 0,
+            queued_at: std::time::Instant::now(),
+            key_label: None,
+            session_key: None,
+            session_label: None,
+            priority: prio,
+            rid: 1,
+            redact_text: false,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ntx, _nrx) = mpsc::channel(32);
+        {
+            let mut queues = state.queues.lock_or_recover();
+            queues
+                .entry("loud".to_string())
+                .or_default()
+                .push_back(mk("missing-model", Priority::Normal, ntx));
+            queues
+                .entry("sched".to_string())
+                .or_default()
+                .push_back(mk("llama3", Priority::Low, tx));
+        }
+
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        // Well inside the loud task's 1 s fail-fast: the low dispatch can only
+        // come from the candidate order actually containing the low tier.
+        let part = tokio::time::timeout(std::time::Duration::from_millis(750), rx.recv())
+            .await
+            .expect("the low task never dispatched while the normal front waited")
+            .expect("responder closed");
+        match part {
+            ResponsePart::Status(status, _) => assert_eq!(status, StatusCode::OK),
+            _ => panic!("expected Status(200), got another part"),
+        }
+        let chat = calls
+            .lock_or_recover()
+            .iter()
+            .filter(|(p, _)| p == "/api/chat")
+            .count();
+        assert_eq!(chat, 1, "only the low task reached the backend");
+        worker.abort();
+    }
+
     #[tokio::test]
     async fn stuck_request_fails_fast_with_503() {
         // Backend that can never serve the requested model (nothing listens).
@@ -8105,6 +8173,8 @@ mod tests {
             Priority::Top,
             "no pin yet"
         );
+        // The wire name the pin endpoint parses (POST {"level":"low"}).
+        assert_eq!(Priority::from_name("low"), Some(Priority::Low));
         // Holding a conversation down at `normal` is a pin too: the claim dies.
         state.session_pins.lock_or_recover().insert(
             k.tag(),
@@ -8117,6 +8187,19 @@ mod tests {
             resolve_priority(&state, &loud, true, Some(&k)),
             Priority::Normal,
             "pinned down"
+        );
+        // A `low` pin holds even a `top` claim down to the scheduled lane.
+        state.session_pins.lock_or_recover().insert(
+            k.tag(),
+            SessionPin {
+                level: Priority::Low,
+                since: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(
+            resolve_priority(&state, &loud, true, Some(&k)),
+            Priority::Low,
+            "pinned down to the scheduled lane"
         );
         // Another conversation is untouched by this pin.
         assert_eq!(

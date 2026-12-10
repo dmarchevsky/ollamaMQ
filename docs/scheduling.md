@@ -79,7 +79,7 @@ Four levels, no numeric weights:
 
 | level | what it does |
 |---|---|
-| `low` | the scheduled-work lane: last **inside its own client's queue**, and between clients it takes a turn only when no other client waits with normal-or-above work it can run — background jobs fill free capacity and never cost a normal request a turn. After **30 minutes** waiting it is scheduled as `normal`, so it can never starve; it buys none of `top`'s privileges |
+| `low` | the scheduled-work lane: last **inside its own client's queue**, and between clients it takes a turn only when no other client waits with normal-or-above work it can run — background jobs fill free capacity and never cost a normal request a turn. After **30 minutes** waiting it is scheduled as `normal`, so it can never starve; it buys none of `top`'s privileges. One consequence: a `low` request no backend can serve at all only fails fast once its turn in the waiting order arrives — under sustained load up to that 30-minute window |
 | `normal` | the fair order everything else queues in |
 | `high` | first **inside its own client's queue** — no other client moves, so one busy user cannot starve another |
 | `top` | first on the whole board: considered before the VIP client, never held back by the cache hold-back (and not charged against its yield budget), and allowed **one** extra dispatch on the backend its conversation is warm on when that backend is otherwise full — never a second |
