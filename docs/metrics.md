@@ -29,7 +29,8 @@ scrape_configs:
 | `ollamamq_generation_seconds_total` / `ollamamq_generation_tokens_total` | counter | client, model, backend — decode time and the tokens generated in it |
 | `ollamamq_prompt_seconds_total` / `ollamamq_prompt_eval_tokens_total` | counter | client, model, backend — prefill time and the prompt tokens evaluated (cache hits excluded) |
 | `ollamamq_affinity_decisions_total` | counter | result — `hit` (a conversation stayed on its backend) / `moved` (it went elsewhere) |
-| `ollamamq_cache_scheduling_total` | counter | action — `held_back` (a KV-cache-cold conversation gave its turn to a cache-hot one) or `reserved_first` (a session's follow-up went ahead of other waiting users inside its slot reservation) |
+| `ollamamq_cache_scheduling_total` | counter | action — `held_back` (a KV-cache-cold conversation gave its turn to a cache-hot one), `reserved_first` (a session's follow-up went ahead of other waiting users inside its slot reservation), `slot_held` (a finished turn kept its slot free for the session's follow-up), `hold_used` (the follow-up took its held slot), `hold_expired` (the hold ran out first) or `new_deferred` (a large first prompt gave way to a cache-hot turn) |
+| `ollamamq_low_sessions_total` | counter | action — `admitted` (a low session started on a quiet backend), `denied` (a low session was parked: backend busy now or over the last 30 min), `evicted` (a waiting normal-or-above request evicted a running low session) |
 | `ollamamq_audit_scanned_total` / `ollamamq_audit_dropped_total` | counter | turns the security audit judged; turns its queue had no room for (the audit fell behind rather than hold anything) |
 | `ollamamq_audit_flags_total` | counter | kind (`injection` `exfil` `recon` `privesc` `harm`) — suspicious-activity flags raised; mark-only, nothing was ever blocked |
 | `ollamamq_audit_backend_down_seconds_total` | counter | seconds the audit backend was not answering and the audit ran scanner-only |

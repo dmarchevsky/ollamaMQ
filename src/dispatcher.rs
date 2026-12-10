@@ -826,8 +826,15 @@ pub struct AppState {
     /// keyed by (session, backend url). See [`ConvCache`] and [`cold_hold`].
     pub conv_cache: Mutex<HashMap<(SessionKey, String), ConvCache>>,
     /// When each session last finished a turn — the slot-reservation window
-    /// for its follow-up request. See [`SLOT_RESERVE`].
+    /// for its follow-up request, and the backend slot held for it. See
+    /// [`SLOT_RESERVE`] and [`SlotHold`].
     pub slot_reserve: Mutex<HashMap<SessionKey, SlotReserve>>,
+    /// Gate state of every `low` session seen recently (see [`LowSession`]).
+    /// A leaf lock.
+    pub low_sessions: Mutex<HashMap<SessionKey, LowSession>>,
+    /// Time-weighted count of busy slots per backend url, for the low gate's
+    /// 30-minute average (see [`LoadTracker`]). A leaf lock.
+    pub backend_load: Mutex<HashMap<String, LoadTracker>>,
     /// `settings.sticky_routing` as a [`StickyMode`] disc; atomic so the
     /// scheduler reads it without another lock.
     pub sticky_mode: std::sync::atomic::AtomicU8,
@@ -1208,18 +1215,34 @@ const CACHE_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(300)
 const CACHE_HISTORY_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(4 * 3600);
 
 /// How long a session's follow-up request outranks every other user's queue
-/// when nothing is measured about that session yet: the client's local tool
-/// time between receiving an answer and sending the next request. Measured on
-/// the reference deployment's request log — median 0.5 s, p99 4.1 s, max 4.3 s
-/// over 595 turn-to-turn continuations. See [`reserve_window`] for how the
-/// window adapts to each session. It costs nothing when the session does not
-/// come back (no queued task, no reorder) and at most one turn per bystander
-/// when it does.
+/// (and how long its slot is held, see [`hold_window`]) when nothing is
+/// measured about that session yet: the client's local tool time between
+/// receiving an answer and sending the next request. Measured on the
+/// reference deployment's request log — median 0.5 s, p99 4.1 s, max 4.3 s
+/// over 595 turn-to-turn continuations.
 const SLOT_RESERVE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Bounds on the adaptive reservation window (see [`reserve_window`]).
+/// Bounds on the adaptive queue-priority window (see [`reorder_window`]).
 const SLOT_RESERVE_MIN: std::time::Duration = std::time::Duration::from_secs(2);
 const SLOT_RESERVE_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Bounds on how long a freed slot is kept idle for the session's follow-up
+/// (see [`hold_window`]). The cap is the point of the whole design: turn gaps
+/// are bimodal — on the 2026-12-10 production log 68% were under 1 s, 90%
+/// under 5 s, 92% under 10 s, and the rest were builds, test runs or a human
+/// typing (20–600 s). An idle slot held through one of those costs more than
+/// the 90–120 s re-prefill it would save, so the hold covers the fast mode
+/// only; a slow follow-up still gets queue priority ([`reorder_window`]).
+const SLOT_HOLD_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+const SLOT_HOLD_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A turn whose prompt was smaller than this is cheap to re-prefill (about
+/// 5 s at the ~1.7k tok/s measured on the reference backend): its slot is not
+/// worth keeping idle.
+const SLOT_HOLD_MIN_PROMPT_TOKENS: u64 = 8_000;
+
+/// How many recent turn-to-turn gaps a session's reservation remembers.
+const SLOT_GAP_RING: usize = 20;
 
 /// How many consecutive dispatches a session may win on its reservation
 /// before it must stand in the ordinary fair order for one round. Without it
@@ -1228,33 +1251,92 @@ const SLOT_RESERVE_MAX: std::time::Duration = std::time::Duration::from_secs(30)
 const SLOT_RESERVE_CHAIN: u16 = 64;
 
 /// A follow-up observed this far after the previous completion is a new
-/// engagement, not a tool turnaround: it never feeds the gap average.
+/// engagement, not a tool turnaround: it never feeds the gap history.
 const SLOT_GAP_IGNORE: std::time::Duration = std::time::Duration::from_secs(900);
 
-/// What the reservation knows about one session: when its last turn
-/// completed, the session's recent worst turn-to-turn turnaround (ms, decay
-/// 2% per later observation; 0 = nothing measured yet), and how many reserved
-/// dispatches it has won in a row.
-#[derive(Clone, Copy, Debug)]
-pub struct SlotReserve {
-    at: std::time::Instant,
-    gap_max_ms: f64,
-    chain: u16,
+/// One backend slot kept free for a session's follow-up: until `until`, the
+/// backend counts as full for every other session (see [`live_holds`]).
+#[derive(Clone, Debug)]
+pub struct SlotHold {
+    backend_url: String,
+    /// [`model_concurrency_key`] of the turn that finished, so the hold also
+    /// counts against that model's per-backend limit.
+    model_key: Option<String>,
+    until: std::time::Instant,
 }
 
-/// The reservation window for a session: 1.5x its recent worst turnaround —
-/// a session keeps its slot at least as long as it ever hesitated, so a fleet
-/// with slow tools (sandbox spins, package installs) is not scheduled by one
-/// deployment's median — clamped to [`SLOT_RESERVE_MIN`]..=[`SLOT_RESERVE_MAX`].
-fn reserve_window(gap_max_ms: f64) -> std::time::Duration {
-    if gap_max_ms <= 0.0 {
-        return SLOT_RESERVE;
+/// What the reservation knows about one session: when its last turn
+/// completed, its recent turn-to-turn gaps (ms, a ring of
+/// [`SLOT_GAP_RING`]), how many reserved dispatches it has won in a row, and
+/// the slot it holds right now, if any.
+#[derive(Clone, Debug)]
+pub struct SlotReserve {
+    at: std::time::Instant,
+    gaps_ms: [u32; SLOT_GAP_RING],
+    /// Valid entries in `gaps_ms` (the ring fills before it wraps).
+    gaps_len: u8,
+    /// Next write position in `gaps_ms`.
+    gaps_next: u8,
+    chain: u16,
+    hold: Option<SlotHold>,
+}
+
+impl SlotReserve {
+    fn new(at: std::time::Instant) -> Self {
+        SlotReserve {
+            at,
+            gaps_ms: [0; SLOT_GAP_RING],
+            gaps_len: 0,
+            gaps_next: 0,
+            chain: 0,
+            hold: None,
+        }
     }
-    let ms = (1.5 * gap_max_ms).clamp(
-        SLOT_RESERVE_MIN.as_secs_f64() * 1000.0,
-        SLOT_RESERVE_MAX.as_secs_f64() * 1000.0,
-    );
-    std::time::Duration::from_secs_f64(ms / 1000.0)
+
+    fn push_gap(&mut self, gap: std::time::Duration) {
+        let ms = gap.as_millis().min(u32::MAX as u128) as u32;
+        self.gaps_ms[self.gaps_next as usize] = ms;
+        self.gaps_next = ((self.gaps_next as usize + 1) % SLOT_GAP_RING) as u8;
+        self.gaps_len = (self.gaps_len as usize + 1).min(SLOT_GAP_RING) as u8;
+    }
+
+    /// The `pct`-th percentile (nearest rank) of the remembered gaps;
+    /// `None` before the first one.
+    fn gap_pct(&self, pct: usize) -> Option<std::time::Duration> {
+        let n = self.gaps_len as usize;
+        if n == 0 {
+            return None;
+        }
+        let mut g: Vec<u32> = self.gaps_ms[..n].to_vec();
+        g.sort_unstable();
+        let rank = (pct * n).div_ceil(100).clamp(1, n);
+        Some(std::time::Duration::from_millis(g[rank - 1] as u64))
+    }
+}
+
+/// How long a session's follow-up keeps queue priority after its last turn:
+/// 1.5x its worst remembered pause — a session keeps its place at least as
+/// long as it recently hesitated, so a fleet with slow tools is not scheduled
+/// by one deployment's median — clamped to
+/// [`SLOT_RESERVE_MIN`]..=[`SLOT_RESERVE_MAX`]. Costs nothing when the
+/// session does not come back: it only reorders a request already queued.
+fn reorder_window(e: &SlotReserve) -> std::time::Duration {
+    match e.gap_pct(100) {
+        None => SLOT_RESERVE,
+        Some(worst) => worst.mul_f64(1.5).clamp(SLOT_RESERVE_MIN, SLOT_RESERVE_MAX),
+    }
+}
+
+/// How long a finished turn's slot is kept idle for the session's follow-up:
+/// 1.5x the session's TYPICAL pause (p80 of the last [`SLOT_GAP_RING`] gaps,
+/// not the worst — one 3-minute build must not idle a slot for dozens of
+/// turns), clamped to [`SLOT_HOLD_MIN`]..=[`SLOT_HOLD_MAX`]. The hold ends
+/// early the moment the follow-up dispatches.
+fn hold_window(e: &SlotReserve) -> std::time::Duration {
+    match e.gap_pct(80) {
+        None => SLOT_RESERVE,
+        Some(typical) => typical.mul_f64(1.5).clamp(SLOT_HOLD_MIN, SLOT_HOLD_MAX),
+    }
 }
 
 /// The last measured prefix-cache hit of one conversation on one backend,
@@ -1372,16 +1454,44 @@ fn estimate_cache_waste(prompt: u64, prompt_secs: f64, prev: Option<&ConvCache>)
     Some(prompt_secs * evicted as f64 / prompt as f64)
 }
 
-/// Note a finished turn so the session's follow-up can keep priority for
-/// [`SLOT_RESERVE`] (see [`slot_reserved`]).
-fn reserve_slot(state: &AppState, key: &SessionKey) {
+/// Note a finished turn so the session's follow-up keeps queue priority
+/// (see [`slot_reserved`]) and, when `hold` names the backend and model the
+/// turn ran on, keep that slot free for the follow-up for [`hold_window`]
+/// (see [`live_holds`]). Returns whether a hold was placed. No hold past the
+/// consecutive-win cap: that round belongs to the ordinary fair order.
+fn reserve_slot(
+    state: &AppState,
+    key: &SessionKey,
+    hold: Option<(String, Option<String>)>,
+) -> bool {
+    let now = std::time::Instant::now();
     let mut table = state.slot_reserve.lock_or_recover();
-    let entry = table.entry(key.clone()).or_insert(SlotReserve {
-        at: std::time::Instant::now(),
-        gap_max_ms: 0.0,
-        chain: 0,
-    });
-    entry.at = std::time::Instant::now();
+    let entry = table.entry(key.clone()).or_insert_with(|| SlotReserve::new(now));
+    entry.at = now;
+    entry.hold = hold
+        .filter(|_| entry.chain < SLOT_RESERVE_CHAIN)
+        .map(|(backend_url, model_key)| SlotHold {
+            backend_url,
+            model_key,
+            until: now + hold_window(entry),
+        });
+    entry.hold.is_some()
+}
+
+/// Whether a finished turn's slot is worth keeping idle for the follow-up:
+/// the session is not `low` (low sessions free their slot at once), the
+/// prompt was big enough that a re-prefill would hurt, and the response did
+/// not end the conversation's work — a `tool_calls` finish means the client
+/// is about to send its next turn; a plain `stop` means it waits on a human.
+/// Unknown finishes hold: that is the agent case, and the hold is short.
+fn hold_worthwhile(
+    priority: Priority,
+    prompt_tokens: u64,
+    finish: Option<crate::metrics::Finish>,
+) -> bool {
+    priority != Priority::Low
+        && prompt_tokens >= SLOT_HOLD_MIN_PROMPT_TOKENS
+        && finish != Some(crate::metrics::Finish::Stop)
 }
 
 /// Feed the observed client turnaround of a dispatching follow-up into the
@@ -1390,22 +1500,24 @@ fn reserve_slot(state: &AppState, key: &SessionKey) {
 /// exists to cover. Also tracks the chain of consecutive reserved wins: a win
 /// at the cap resets it, forcing exactly one ordinary fair round every
 /// [`SLOT_RESERVE_CHAIN`] turns, and any dispatch that came in outside the
-/// window resets it too.
-fn note_follow_up(state: &AppState, key: &SessionKey, arrived: std::time::Instant) {
+/// window resets it too. Releases the session's slot hold (the follow-up is
+/// taking a slot now) and returns whether one was still live.
+fn note_follow_up(state: &AppState, key: &SessionKey, arrived: std::time::Instant) -> bool {
     let mut table = state.slot_reserve.lock_or_recover();
     let Some(entry) = table.get_mut(key) else {
-        return;
+        return false;
     };
+    let now = std::time::Instant::now();
+    let held = entry.hold.take().is_some_and(|h| h.until > now);
     let Some(gap) = arrived.checked_duration_since(entry.at) else {
         entry.chain = 0; // queued during its own previous turn: not a turnaround
-        return;
+        return held;
     };
     if gap >= SLOT_GAP_IGNORE {
         entry.chain = 0; // a new engagement, not a running cycle
-        return;
+        return held;
     }
-    let gap_ms = gap.as_secs_f64() * 1000.0;
-    entry.chain = if gap < reserve_window(entry.gap_max_ms) {
+    entry.chain = if gap < reorder_window(entry) {
         if entry.chain >= SLOT_RESERVE_CHAIN {
             0
         } else {
@@ -1414,9 +1526,74 @@ fn note_follow_up(state: &AppState, key: &SessionKey, arrived: std::time::Instan
     } else {
         0
     };
-    // Decaying max: the window covers this session's worst recent pause, and
-    // a fleet-wide slowdown is followed within a few turns.
-    entry.gap_max_ms = gap_ms.max(entry.gap_max_ms * 0.98);
+    entry.push_gap(gap);
+    held
+}
+
+/// The slot holds in force at `now`, as `(session, hold)`; expired holds are
+/// dropped from the table on the way and counted in the return's second
+/// field.
+fn live_holds(
+    table: &mut HashMap<SessionKey, SlotReserve>,
+    now: std::time::Instant,
+) -> (Vec<(SessionKey, SlotHold)>, usize) {
+    let mut live = Vec::new();
+    let mut expired = 0;
+    for (k, e) in table.iter_mut() {
+        match &e.hold {
+            Some(h) if h.until > now => live.push((k.clone(), h.clone())),
+            Some(_) => {
+                e.hold = None;
+                expired += 1;
+            }
+            None => {}
+        }
+    }
+    (live, expired)
+}
+
+/// Slots on `backend_url` held for sessions other than `session` — what a
+/// task of `session` must count as occupied — overall and for `model_key`.
+fn held_for_others(
+    holds: &[(SessionKey, SlotHold)],
+    backend_url: &str,
+    session: Option<&SessionKey>,
+    model_key: Option<&str>,
+) -> (usize, usize) {
+    let mut all = 0;
+    let mut model = 0;
+    for (k, h) in holds {
+        if h.backend_url != backend_url || Some(k) == session {
+            continue;
+        }
+        all += 1;
+        if model_key.is_some() && h.model_key.as_deref() == model_key {
+            model += 1;
+        }
+    }
+    (all, model)
+}
+
+/// Live slot holds on `backend_url` (all sessions).
+fn holds_on(state: &AppState, backend_url: &str) -> usize {
+    let now = std::time::Instant::now();
+    state
+        .slot_reserve
+        .lock_or_recover()
+        .values()
+        .filter(|e| e.hold.as_ref().is_some_and(|h| h.backend_url == backend_url && h.until > now))
+        .count()
+}
+
+/// The earliest moment a live hold runs out, so an idle dispatcher wakes to
+/// hand the slot on instead of sleeping a full tick past it.
+fn next_hold_expiry(state: &AppState) -> Option<std::time::Instant> {
+    state
+        .slot_reserve
+        .lock_or_recover()
+        .values()
+        .filter_map(|e| e.hold.as_ref().map(|h| h.until))
+        .min()
 }
 
 /// Decide whether a user's front request should wait this selection round.
@@ -1496,9 +1673,29 @@ fn cold_hold(
     }
 }
 
+/// A first prompt at least this large (estimated as body bytes / 4) is a
+/// multi-minute prefill on the reference backend: 100–200k-token new sessions
+/// took 74–127 s in the 2026-12-10 incident.
+const NEW_BIG_PROMPT_TOKENS: u64 = 32_000;
+
+/// Whether this request should give way to cache-hot turns: a large prompt
+/// from a conversation the proxy has no cache record of anywhere (a new
+/// session, or one with no session identity). Its prefill evicts the working
+/// set of the sessions mid-cycle, so it lines up behind them — for at most
+/// [`CACHE_HOLD_PASSES`] dispatches, the same yield budget [`cold_hold`] has.
+/// A `top` request never waits.
+fn defer_new_big(t: &Task, conv_cache: &HashMap<(SessionKey, String), ConvCache>) -> bool {
+    t.priority != Priority::Top
+        && t.cache_passes < CACHE_HOLD_PASSES
+        && t.body.len() as u64 / 4 >= NEW_BIG_PROMPT_TOKENS
+        && t.session_key
+            .as_ref()
+            .is_none_or(|k| !conv_cache.keys().any(|(ck, _)| ck == k))
+}
+
 /// Whether this session finished a turn recently enough that its queued
 /// follow-up goes first this round: inside its adaptive reservation window
-/// (see [`reserve_window`]) and under the consecutive-win cap
+/// (see [`reorder_window`]) and under the consecutive-win cap
 /// ([`SLOT_RESERVE_CHAIN`]). Fail-open: an unknown session or no reservation
 /// is never privileged.
 fn slot_reserved(
@@ -1509,7 +1706,7 @@ fn slot_reserved(
     session_key.is_some_and(|key| {
         reserved.get(key).is_some_and(|e| {
             e.chain < SLOT_RESERVE_CHAIN
-                && now.saturating_duration_since(e.at) < reserve_window(e.gap_max_ms)
+                && now.saturating_duration_since(e.at) < reorder_window(e)
         })
     })
 }
@@ -1951,13 +2148,238 @@ fn next_pos(q: &VecDeque<Task>) -> Option<usize> {
 
 /// The priority a task is **scheduled** at: `low` until [`LOW_AGING`] has passed
 /// since it was queued, then `Normal` again. Only order comparisons use this;
-/// display, logs and the API keep the declared level.
+/// display, logs and the API keep the declared level. A low request that
+/// belongs to a session never ages: the session gate (see [`LowSession`])
+/// decides when it runs, and aging would let a parked session walk around it.
 fn effective_priority(t: &Task, now: std::time::Instant) -> Priority {
-    if t.priority == Priority::Low && now.duration_since(t.queued_at) >= LOW_AGING {
+    if t.priority == Priority::Low
+        && t.session_key.is_none()
+        && now.duration_since(t.queued_at) >= LOW_AGING
+    {
         Priority::Normal
     } else {
         t.priority
     }
+}
+
+/// Window of the backend load average the low gate looks at, and how long an
+/// evicted low session stays out.
+const LOW_LOAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const LOW_EVICT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// A low session starts only while its backend averaged fewer busy slots than
+/// this over [`LOW_LOAD_WINDOW`] ...
+const LOW_MAX_AVG_LOAD: f64 = 2.0;
+/// ... and has fewer than this busy right now (in-flight requests plus slot
+/// holds).
+const LOW_MAX_ACTIVE: usize = 2;
+
+/// An admitted low session that sends nothing for this long has finished its
+/// engagement: its next request goes through the gate again.
+const LOW_ADMIT_IDLE: std::time::Duration = SLOT_GAP_IGNORE;
+
+/// Where a `low` session stands with the gate. A low session is decided as a
+/// whole, not request by request: per-request deference let a low agent slip
+/// into every momentarily free slot mid-cycle and churn the KV cache of the
+/// sessions it was supposed to yield to.
+///
+/// - **Admitted**: the backend was quiet when it started (see [`low_gate_open`]);
+///   its follow-ups run without re-checking — its own load must not count
+///   against it — until it idles out ([`LOW_ADMIT_IDLE`]) or is evicted.
+/// - **Evicted**: a normal-or-above request was left waiting for its backend.
+///   The answer in progress finishes; later requests are parked until the
+///   cooldown ([`LOW_EVICT_COOLDOWN`]) has passed and the gate opens again.
+/// - **Waiting**: parked at the gate, never admitted yet.
+///
+/// Low sessions never get a slot hold (see [`hold_worthwhile`]).
+#[derive(Clone, Debug)]
+pub enum LowSession {
+    Admitted {
+        backend_url: String,
+        last_seen: std::time::Instant,
+    },
+    Evicted {
+        at: std::time::Instant,
+    },
+    Waiting {
+        since: std::time::Instant,
+    },
+}
+
+/// Time-weighted number of busy slots on one backend (in-flight requests plus
+/// slot holds), kept as one-minute integrals so the average over the last
+/// [`LOW_LOAD_WINDOW`] is exact to the minute.
+#[derive(Clone, Debug)]
+pub struct LoadTracker {
+    started: std::time::Instant,
+    last: std::time::Instant,
+    current: usize,
+    /// `(minute since started, busy-slot seconds in it)`, oldest first.
+    buckets: VecDeque<(u64, f64)>,
+}
+
+impl LoadTracker {
+    pub fn new(now: std::time::Instant) -> Self {
+        LoadTracker {
+            started: now,
+            last: now,
+            current: 0,
+            buckets: VecDeque::new(),
+        }
+    }
+
+    fn minute(&self, t: std::time::Instant) -> u64 {
+        t.saturating_duration_since(self.started).as_secs() / 60
+    }
+
+    /// Integrate the current count up to `now`.
+    fn advance(&mut self, now: std::time::Instant) {
+        let mut t = self.last;
+        while t < now {
+            let m = self.minute(t);
+            let boundary = self.started + std::time::Duration::from_secs((m + 1) * 60);
+            let seg_end = boundary.min(now);
+            let secs = seg_end.saturating_duration_since(t).as_secs_f64() * self.current as f64;
+            match self.buckets.back_mut() {
+                Some((bm, v)) if *bm == m => *v += secs,
+                _ => self.buckets.push_back((m, secs)),
+            }
+            t = seg_end;
+        }
+        self.last = self.last.max(now);
+        let keep_from = self.minute(now).saturating_sub(LOW_LOAD_WINDOW.as_secs() / 60);
+        while self.buckets.front().is_some_and(|(m, _)| *m < keep_from) {
+            self.buckets.pop_front();
+        }
+    }
+
+    /// The busy-slot count changed to `count` at `now`.
+    pub fn set(&mut self, now: std::time::Instant, count: usize) {
+        self.advance(now);
+        self.current = count;
+    }
+
+    /// Average busy slots over the last [`LOW_LOAD_WINDOW`] (or since the
+    /// tracker started, for a younger one — at least a minute, so a restart
+    /// does not read one busy second as a busy half hour).
+    pub fn avg(&mut self, now: std::time::Instant) -> f64 {
+        self.advance(now);
+        // The window [now - 30 min, now] covers the current (partial) minute,
+        // the 29 before it in full, and the part of the minute 30 back that
+        // the current one has not yet replaced.
+        let window_min = LOW_LOAD_WINDOW.as_secs() / 60;
+        let cur = self.minute(now);
+        let age = now.saturating_duration_since(self.started).as_secs_f64();
+        let frac = (age - (cur * 60) as f64) / 60.0;
+        let total: f64 = self
+            .buckets
+            .iter()
+            .filter_map(|(m, v)| {
+                if *m + window_min < cur {
+                    None
+                } else if *m + window_min == cur {
+                    Some(v * (1.0 - frac))
+                } else {
+                    Some(*v)
+                }
+            })
+            .sum();
+        let span = now
+            .saturating_duration_since(self.started)
+            .clamp(std::time::Duration::from_secs(60), LOW_LOAD_WINDOW);
+        total / span.as_secs_f64()
+    }
+}
+
+/// Record that `url` now has `busy` slots taken (in-flight requests plus slot
+/// holds), for the low gate's load average.
+fn note_backend_load(state: &AppState, url: &str, busy: usize) {
+    let now = std::time::Instant::now();
+    state
+        .backend_load
+        .lock_or_recover()
+        .entry(url.to_string())
+        .or_insert_with(|| LoadTracker::new(now))
+        .set(now, busy);
+}
+
+/// Whether a not-yet-admitted low session may start on this backend: its
+/// 30-minute average load is under [`LOW_MAX_AVG_LOAD`] and it has fewer than
+/// [`LOW_MAX_ACTIVE`] slots busy right now. (The third condition — not
+/// evicted recently — is the session's own, see [`low_admission`].)
+fn low_gate_open(state: &AppState, url: &str, busy_now: usize) -> bool {
+    if busy_now >= LOW_MAX_ACTIVE {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let avg = state
+        .backend_load
+        .lock_or_recover()
+        .get_mut(url)
+        .map_or(0.0, |t| t.avg(now));
+    avg < LOW_MAX_AVG_LOAD
+}
+
+/// What the gate says about a low session's next request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LowAdmission {
+    /// Admitted earlier and still live: it may run, on this backend only.
+    Admitted(String),
+    /// Evicted inside the cooldown: parked whatever the load.
+    Parked,
+    /// Not admitted: it may start on a backend whose gate is open.
+    Gate,
+}
+
+fn low_admission(
+    table: &HashMap<SessionKey, LowSession>,
+    key: &SessionKey,
+    now: std::time::Instant,
+) -> LowAdmission {
+    match table.get(key) {
+        Some(LowSession::Admitted { backend_url, last_seen })
+            if now.saturating_duration_since(*last_seen) < LOW_ADMIT_IDLE =>
+        {
+            LowAdmission::Admitted(backend_url.clone())
+        }
+        Some(LowSession::Evicted { at })
+            if now.saturating_duration_since(*at) < LOW_EVICT_COOLDOWN =>
+        {
+            LowAdmission::Parked
+        }
+        _ => LowAdmission::Gate,
+    }
+}
+
+/// Evict every admitted low session placed on one of `urls`: a normal-or-above
+/// request is waiting for those backends. What they are generating now
+/// finishes; nothing more of theirs is dispatched until the gate readmits
+/// them. Returns how many were evicted.
+fn evict_low_sessions(state: &AppState, urls: &[&str]) -> usize {
+    let now = std::time::Instant::now();
+    let mut evicted = 0;
+    for v in state.low_sessions.lock_or_recover().values_mut() {
+        if let LowSession::Admitted { backend_url, .. } = v
+            && urls.contains(&backend_url.as_str())
+        {
+            *v = LowSession::Evicted { at: now };
+            evicted += 1;
+        }
+    }
+    evicted
+}
+
+/// Forget gate state nobody can act on any more: idle admissions, evictions
+/// past their cooldown, sessions that stopped waiting.
+fn prune_low_sessions(state: &AppState) {
+    let now = std::time::Instant::now();
+    state.low_sessions.lock_or_recover().retain(|_, v| match v {
+        LowSession::Admitted { last_seen, .. } => {
+            now.saturating_duration_since(*last_seen) < LOW_ADMIT_IDLE
+        }
+        LowSession::Evicted { at } => now.saturating_duration_since(*at) < LOW_EVICT_COOLDOWN,
+        LowSession::Waiting { since } => now.saturating_duration_since(*since) < LOW_AGING,
+    });
 }
 
 /// True when the client's next task runs at `low` and has not aged into a
@@ -2025,7 +2447,9 @@ fn prune_conv_cache(state: &AppState) {
     state
         .slot_reserve
         .lock_or_recover()
-        .retain(|_, e| now.saturating_duration_since(e.at) < SLOT_RESERVE_MAX);
+        // The gap history must outlive a slow tool call (it is what sizes
+        // the next hold), so entries live as long as a gap still counts.
+        .retain(|_, e| now.saturating_duration_since(e.at) < SLOT_GAP_IGNORE);
 }
 
 /// Backends come and go: forget every remembered placement.
@@ -2107,6 +2531,8 @@ impl AppState {
             affinity: Mutex::new(HashMap::new()),
             conv_cache: Mutex::new(HashMap::new()),
             slot_reserve: Mutex::new(HashMap::new()),
+            low_sessions: Mutex::new(HashMap::new()),
+            backend_load: Mutex::new(HashMap::new()),
             sticky_mode: std::sync::atomic::AtomicU8::new(
                 crate::config::StickyMode::default() as u8,
             ),
@@ -2882,17 +3308,32 @@ pub fn build_model_limits(configs: &[crate::config::ModelConfig]) -> HashMap<Str
 
 /// True when the backend has room for one more in-flight request: under the
 /// global per-backend cap, and — for model requests — under that model's limit.
+#[cfg(test)]
 fn backend_has_capacity(
     b: &BackendStatus,
     model_key: Option<&str>,
     model_limit: u32,
     cap: u32,
 ) -> bool {
-    if b.active_requests >= cap as usize {
+    backend_has_capacity_held(b, model_key, model_limit, cap, 0, 0)
+}
+
+/// [`backend_has_capacity`] with `held` slots of the backend — `held_model`
+/// of them for this model — kept free for other sessions' follow-ups (see
+/// [`SlotHold`]): to this request they are as taken as running ones.
+fn backend_has_capacity_held(
+    b: &BackendStatus,
+    model_key: Option<&str>,
+    model_limit: u32,
+    cap: u32,
+    held: usize,
+    held_model: usize,
+) -> bool {
+    if b.active_requests + held >= cap as usize {
         return false;
     }
     match model_key {
-        Some(k) => *b.active_by_model.get(k).unwrap_or(&0) < model_limit,
+        Some(k) => *b.active_by_model.get(k).unwrap_or(&0) as usize + held_model < model_limit as usize,
         None => true,
     }
 }
@@ -3267,6 +3708,7 @@ pub async fn run_worker(state: Arc<AppState>) {
             prune_idle_users(&prune_state, USER_RETENTION);
             prune_affinity(&prune_state);
             prune_conv_cache(&prune_state);
+            prune_low_sessions(&prune_state);
         }
     });
 
@@ -3305,6 +3747,22 @@ pub async fn run_worker(state: Arc<AppState>) {
             // Taken before the backends lock: the policy lock is a leaf.
             let policy = state.model_policy();
             let mut backends = state.backends.lock_or_recover();
+            // Slots kept free for sessions mid-cycle (see `SlotHold`): for
+            // every other session the backend is that much fuller this round.
+            let holds = {
+                let (live, expired) = live_holds(
+                    &mut state.slot_reserve.lock_or_recover(),
+                    std::time::Instant::now(),
+                );
+                if expired > 0 {
+                    state.metrics.inc(
+                        &crate::metrics::CACHE_SCHEDULING,
+                        &["hold_expired"],
+                        expired as f64,
+                    );
+                }
+                live
+            };
             let mut last_idx = state
                 .last_backend_idx
                 .load(std::sync::atomic::Ordering::Relaxed);
@@ -3419,6 +3877,7 @@ pub async fn run_worker(state: Arc<AppState>) {
                                     &backends,
                                     now,
                                 )
+                                || defer_new_big(t, &conv_cache)
                         })
                     };
                     // Slot reservation first: a session that finished a turn
@@ -3477,11 +3936,19 @@ pub async fn run_worker(state: Arc<AppState>) {
                     // so the pin lookup above and the removal below still line
                     // up with it.
                     let mut positions: Vec<usize> = (0..queue_len).collect();
+                    // Among equals, a large first prompt goes after the
+                    // turns whose context is resident (see `defer_new_big`):
+                    // most agents share one client queue, so this is where a
+                    // new session would otherwise evict the working set.
                     if queue_len > 1
                         && let Some(q) = queues.get(user_id)
                     {
+                        let conv_cache = state.conv_cache.lock_or_recover();
                         positions.sort_by_key(|&p| {
-                            std::cmp::Reverse(effective_priority(&q[p], eff_now))
+                            (
+                                std::cmp::Reverse(effective_priority(&q[p], eff_now)),
+                                defer_new_big(&q[p], &conv_cache),
+                            )
                         });
                     }
                     for pos in positions {
@@ -3542,14 +4009,28 @@ pub async fn run_worker(state: Arc<AppState>) {
                             .filter(|(i, b)| {
                                 let online = b.is_online;
                                 let (cap, detected) = state.backend_capacity(b);
+                                // `top` outranks every hold: it is first on
+                                // the whole board.
+                                let (held, held_model) = if task_ref.priority == Priority::Top {
+                                    (0, 0)
+                                } else {
+                                    held_for_others(
+                                        &holds,
+                                        &b.url,
+                                        pending_session_key.as_ref(),
+                                        model_key.as_deref(),
+                                    )
+                                };
                                 let free = metadata
                                     || (over_cap.as_deref() == Some(b.url.as_str())
                                         && b.active_requests == cap as usize)
-                                    || backend_has_capacity(
+                                    || backend_has_capacity_held(
                                         b,
                                         model_key.as_deref(),
                                         model_limit_on(cap, detected),
                                         cap,
+                                        held,
+                                        held_model,
                                     );
                                 let no_op = metadata || !control_busy.contains(i);
                                 if !online || !free || !no_op {
@@ -3668,24 +4149,51 @@ pub async fn run_worker(state: Arc<AppState>) {
                             // nothing will ever pick it up: warn once, then fail fast with 503
                             // after stuck_timeout instead of letting the client hang forever.
                             // A disabled backend never comes back by itself.
-                            let satisfiable = backends.iter().any(|b| {
-                                !b.disabled
-                                    && family_compatible(b, route_families)
-                                    && match &task_ref.requested_model {
-                                        // A pinned model is only satisfiable by a backend
-                                        // that also passes the pin filter — strict pinning
-                                        // fails with 503 instead of routing elsewhere.
-                                        Some(model) => {
-                                            model_routable(model, &b.available_models)
-                                                && policy_allows(&policy, model, &b.url, &b.available_models)
-                                                && pin.as_ref().is_none_or(|pins| {
-                                                    pins.iter()
-                                                        .any(|p| pin_url_matches(p, &b.url))
-                                                })
+                            let able: Vec<&str> = backends
+                                .iter()
+                                .filter(|b| {
+                                    !b.disabled
+                                        && family_compatible(b, route_families)
+                                        && match &task_ref.requested_model {
+                                            // A pinned model is only satisfiable by a backend
+                                            // that also passes the pin filter — strict pinning
+                                            // fails with 503 instead of routing elsewhere.
+                                            Some(model) => {
+                                                model_routable(model, &b.available_models)
+                                                    && policy_allows(&policy, model, &b.url, &b.available_models)
+                                                    && pin.as_ref().is_none_or(|pins| {
+                                                        pins.iter()
+                                                            .any(|p| pin_url_matches(p, &b.url))
+                                                    })
+                                            }
+                                            None => true,
                                         }
-                                        None => true,
-                                    }
-                            });
+                                })
+                                .map(|b| b.url.as_str())
+                                .collect();
+                            let satisfiable = !able.is_empty();
+                            // A normal-or-above request is left waiting for
+                            // these backends: every low session running on
+                            // them is evicted (see [`LowSession`]).
+                            if satisfiable
+                                && !metadata
+                                && effective_priority(task_ref, eff_now) >= Priority::Normal
+                            {
+                                let n = evict_low_sessions(state.as_ref(), &able);
+                                if n > 0 {
+                                    info!(
+                                        "evicted {} low session(s): a {} request of {} is waiting",
+                                        n,
+                                        task_prio.as_str(),
+                                        user_id
+                                    );
+                                    state.metrics.inc(
+                                        &crate::metrics::LOW_SESSIONS,
+                                        &["evicted"],
+                                        n as f64,
+                                    );
+                                }
+                            }
 
                             if !satisfiable
                                 && task_ref.queued_at.elapsed() >= state.stuck_timeout()
@@ -3852,12 +4360,112 @@ pub async fn run_worker(state: Arc<AppState>) {
                             continue;
                         }
 
+                        // The low-session gate (see [`LowSession`]): an
+                        // admitted session runs on its backend only; a new one
+                        // only where the backend is quiet; an evicted one not
+                        // at all until its cooldown has passed.
+                        let low_session = (task_prio == Priority::Low && !metadata)
+                            .then_some(pending_session_key.as_ref())
+                            .flatten();
+                        let mut low_admits = false;
+                        let eligible_indices = match low_session {
+                            None => eligible_indices,
+                            Some(k) => {
+                                let now = std::time::Instant::now();
+                                let mut low = state.low_sessions.lock_or_recover();
+                                let verdict = low_admission(&low, k, now);
+                                let allowed: Vec<usize> = match &verdict {
+                                    LowAdmission::Admitted(url)
+                                        if backends.iter().any(|b| b.is_online && &b.url == url) =>
+                                    {
+                                        eligible_indices
+                                            .iter()
+                                            .copied()
+                                            .filter(|&i| &backends[i].url == url)
+                                            .collect()
+                                    }
+                                    LowAdmission::Parked => Vec::new(),
+                                    // Not admitted (or its backend is gone):
+                                    // the gate decides, backend by backend.
+                                    _ => {
+                                        low_admits = true;
+                                        eligible_indices
+                                            .iter()
+                                            .copied()
+                                            .filter(|&i| {
+                                                let b = &backends[i];
+                                                let (held, _) =
+                                                    held_for_others(&holds, &b.url, None, None);
+                                                low_gate_open(
+                                                    state.as_ref(),
+                                                    &b.url,
+                                                    b.active_requests + held,
+                                                )
+                                            })
+                                            .collect()
+                                    }
+                                };
+                                if allowed.is_empty() {
+                                    // Count a parked session once, not once
+                                    // per selection round.
+                                    if low_admits
+                                        && !matches!(low.get(k), Some(LowSession::Waiting { .. }))
+                                    {
+                                        low.insert(k.clone(), LowSession::Waiting { since: now });
+                                        state.metrics.inc(
+                                            &crate::metrics::LOW_SESSIONS,
+                                            &["denied"],
+                                            1.0,
+                                        );
+                                    }
+                                    continue;
+                                }
+                                allowed
+                            }
+                        };
+
                         let task = queues.get_mut(user_id).unwrap().remove(pos).unwrap();
                         // Observe this follow-up's client turnaround to adapt
                         // the session's reservation window and chain (see
-                        // [`note_follow_up`]).
-                        if let Some(key) = task.session_key.as_ref() {
-                            note_follow_up(state.as_ref(), key, task.queued_at);
+                        // [`note_follow_up`]); its slot hold, if any, is
+                        // released — it is taking a slot now.
+                        if let Some(key) = task.session_key.as_ref()
+                            && note_follow_up(state.as_ref(), key, task.queued_at)
+                        {
+                            state
+                                .metrics
+                                .inc(&crate::metrics::CACHE_SCHEDULING, &["hold_used"], 1.0);
+                        }
+                        // Large first prompts that this dispatch went ahead
+                        // of spend one yield each (see `defer_new_big`), so
+                        // their wait stays bounded.
+                        {
+                            let conv_cache = state.conv_cache.lock_or_recover();
+                            let mut deferred = 0u32;
+                            // The front task of a held-back user is charged
+                            // by the `cold_hold` accounting below already.
+                            let cold_charged = !cold_users.is_empty() && !cold_users.contains(user_id);
+                            for (u, q) in queues.iter_mut() {
+                                let front = (cold_charged && cold_users.contains(u))
+                                    .then(|| next_pos(q))
+                                    .flatten();
+                                for (i, t) in q.iter_mut().enumerate() {
+                                    if Some(i) != front
+                                        && t.queued_at <= task.queued_at
+                                        && defer_new_big(t, &conv_cache)
+                                    {
+                                        t.cache_passes = t.cache_passes.saturating_add(1);
+                                        deferred += 1;
+                                    }
+                                }
+                            }
+                            if deferred > 0 {
+                                state.metrics.inc(
+                                    &crate::metrics::CACHE_SCHEDULING,
+                                    &["new_deferred"],
+                                    deferred as f64,
+                                );
+                            }
                         }
                         // A cache-hot turn went ahead of the held
                         // conversations: charge each of them a yield, so
@@ -3940,6 +4548,29 @@ pub async fn run_worker(state: Arc<AppState>) {
                             }
                             backends[selected_backend_idx].current_model =
                                 task.requested_model.clone();
+                            note_backend_load(
+                                state.as_ref(),
+                                &backends[selected_backend_idx].url,
+                                backends[selected_backend_idx].active_requests
+                                    + holds_on(state.as_ref(), &backends[selected_backend_idx].url),
+                            );
+                        }
+                        if let Some(k) = task.session_key.as_ref().filter(|_| low_session.is_some()) {
+                            state.low_sessions.lock_or_recover().insert(
+                                k.clone(),
+                                LowSession::Admitted {
+                                    backend_url: backends[selected_backend_idx].url.clone(),
+                                    last_seen: std::time::Instant::now(),
+                                },
+                            );
+                            if low_admits {
+                                info!(
+                                    "admitted low session {} on {}",
+                                    k.tag(),
+                                    backends[selected_backend_idx].url
+                                );
+                                state.metrics.inc(&crate::metrics::LOW_SESSIONS, &["admitted"], 1.0);
+                            }
                         }
 
                         selection = Some((
@@ -4391,10 +5022,49 @@ pub async fn run_worker(state: Arc<AppState>) {
                                         && !client_disconnected
                                         && let Some(key) = task.session_key.as_ref()
                                     {
-                                        // The follow-up (the client's next tool
-                                        // call) keeps queue priority while the
-                                        // session visibly stays active.
-                                        reserve_slot(&state_clone, key);
+                                        if task.priority == Priority::Low {
+                                            // A low session gets no reservation
+                                            // and no hold: its slot is free the
+                                            // moment the answer ends. It only
+                                            // keeps its admission alive.
+                                            if let Some(LowSession::Admitted { last_seen, .. }) =
+                                                state_clone.low_sessions.lock_or_recover().get_mut(key)
+                                            {
+                                                *last_seen = std::time::Instant::now();
+                                            }
+                                        } else {
+                                            // The follow-up (the client's next
+                                            // tool call) keeps queue priority
+                                            // and, when worth it, this very
+                                            // slot (see `SlotHold`) — placed
+                                            // before the slot is released below,
+                                            // so no other session can slip in.
+                                            let prompt = usage
+                                                .map(|u| u.prompt)
+                                                .filter(|&p| p > 0)
+                                                .unwrap_or(est_prompt_tokens);
+                                            let hold = (!metadata
+                                                && hold_worthwhile(
+                                                    task.priority,
+                                                    prompt,
+                                                    crate::metrics::parse_finish(&tail),
+                                                ))
+                                            .then(|| {
+                                                (
+                                                    backend_url.clone(),
+                                                    task.requested_model
+                                                        .as_deref()
+                                                        .map(model_concurrency_key),
+                                                )
+                                            });
+                                            if reserve_slot(&state_clone, key, hold) {
+                                                metrics.inc(
+                                                    &crate::metrics::CACHE_SCHEDULING,
+                                                    &["slot_held"],
+                                                    1.0,
+                                                );
+                                            }
+                                        }
                                         if cache_watched
                                             && let Some(hit) =
                                                 usage.and_then(|u| cache_hit_pct(u.prompt, u.prompt_eval))
@@ -4635,6 +5305,8 @@ pub async fn run_worker(state: Arc<AppState>) {
                             if b.active_requests == 0 {
                                 b.current_model = None;
                             }
+                            let busy = b.active_requests + holds_on(&state_clone, &b.url);
+                            note_backend_load(&state_clone, &b.url, busy);
                         }
                         if delivered {
                             b.processed_count += 1;
@@ -4645,11 +5317,19 @@ pub async fn run_worker(state: Arc<AppState>) {
             }
             None => {
                 // Tick at least once per second so stuck-timeout drops are
-                // enforced even when no new events arrive.
+                // enforced even when no new events arrive — sooner when a slot
+                // hold runs out first, so its slot is handed on at once.
+                let tick = next_hold_expiry(&state)
+                    .map(|t| t.saturating_duration_since(std::time::Instant::now()))
+                    .unwrap_or(std::time::Duration::from_secs(1))
+                    .clamp(
+                        std::time::Duration::from_millis(5),
+                        std::time::Duration::from_secs(1),
+                    );
                 tokio::select! {
                     _ = state.notify.notified() => {},
                     _ = state.backend_freed.notified() => {},
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                    _ = tokio::time::sleep(tick) => {},
                 }
             }
         }
@@ -7478,18 +8158,21 @@ mod tests {
         assert_eq!(v.last_seen(), half);
     }
 
-        #[test]
+    #[test]
     fn slot_reserve_privileges_only_a_recent_session() {
         let k = key("thread", "m");
         let other = key("other", "m");
         let now = std::time::Instant::now();
-        let entry = |at: std::time::Instant, gap_max: f64, chain: u16| SlotReserve {
-            at,
-            gap_max_ms: gap_max,
-            chain,
+        let entry = |at: std::time::Instant, gaps: &[u64], chain: u16| {
+            let mut e = SlotReserve::new(at);
+            for g in gaps {
+                e.push_gap(std::time::Duration::from_millis(*g));
+            }
+            e.chain = chain;
+            e
         };
         let reserved =
-            HashMap::from([(k.clone(), entry(now - std::time::Duration::from_secs(3), 0.0, 0))]);
+            HashMap::from([(k.clone(), entry(now - std::time::Duration::from_secs(3), &[], 0))]);
         // A session that finished a turn inside the window goes first.
         assert!(slot_reserved(Some(&k), &reserved, now));
         // Everything else is ordinary traffic.
@@ -7505,19 +8188,19 @@ mod tests {
         // after its last turn (window 30 s); the unmeasured default is 5 s.
         let slow = HashMap::from([(
             k.clone(),
-            entry(now - std::time::Duration::from_secs(12), 20_000.0, 0),
+            entry(now - std::time::Duration::from_secs(12), &[500, 20_000], 0),
         )]);
         assert!(slot_reserved(Some(&k), &slow, now));
         // ... and a snappy one (worst pause 0.1 s -> 2 s floor) is not.
         let fast = HashMap::from([(
             k.clone(),
-            entry(now - std::time::Duration::from_secs(3), 100.0, 0),
+            entry(now - std::time::Duration::from_secs(3), &[100], 0),
         )]);
         assert!(!slot_reserved(Some(&k), &fast, now));
         // The consecutive-win cap forces an ordinary round at the limit.
         let chained = HashMap::from([(
             k.clone(),
-            entry(now - std::time::Duration::from_secs(1), 0.0, SLOT_RESERVE_CHAIN),
+            entry(now - std::time::Duration::from_secs(1), &[], SLOT_RESERVE_CHAIN),
         )]);
         assert!(!slot_reserved(Some(&k), &chained, now));
     }
@@ -7529,43 +8212,344 @@ mod tests {
         // Scripted clock: completions land one second apart, so every
         // observed turnaround is 1 s until the scripted 20 s pause.
         let c = std::time::Instant::now();
-        state.slot_reserve.lock_or_recover().insert(
-            k.clone(),
-            SlotReserve {
-                at: c,
-                gap_max_ms: 0.0,
-                chain: 0,
-            },
-        );
+        state
+            .slot_reserve
+            .lock_or_recover()
+            .insert(k.clone(), SlotReserve::new(c));
         for turn in 1..=3u64 {
             note_follow_up(state.as_ref(), &k, c + std::time::Duration::from_secs(turn));
             let mut table = state.slot_reserve.lock_or_recover();
             let e = table.get_mut(&k).unwrap();
             assert_eq!(e.chain, turn as u16, "reserved win each turn");
-            assert!((e.gap_max_ms - 1_000.0).abs() < 40.0);
+            assert_eq!(e.gap_pct(100), Some(std::time::Duration::from_secs(1)));
             e.at = c + std::time::Duration::from_secs(turn); // the completion
         }
         // A 20 s pause exceeds the 2 s floor window: chain resets and the
-        // decaying max adopts it (window would now be 30 s, clamped).
-        note_follow_up(
-            state.as_ref(),
-            &k,
-            c + std::time::Duration::from_secs(23),
-        );
-        let e: SlotReserve = state.slot_reserve.lock_or_recover()[&k];
+        // worst gap adopts it (window would now be 30 s, clamped) ...
+        note_follow_up(state.as_ref(), &k, c + std::time::Duration::from_secs(23));
+        let e = state.slot_reserve.lock_or_recover()[&k].clone();
         assert_eq!(e.chain, 0, "a dispatch outside the window breaks the chain");
-        assert!((e.gap_max_ms - 20_000.0).abs() < 60.0);
-        assert_eq!(reserve_window(e.gap_max_ms), SLOT_RESERVE_MAX);
+        assert_eq!(e.gap_pct(100), Some(std::time::Duration::from_secs(20)));
+        assert_eq!(reorder_window(&e), SLOT_RESERVE_MAX);
+        // ... while the hold, sized by the typical gap, stays short: p80 of
+        // [1, 1, 1, 20] s is 20 s here, but one more fast turn brings it back.
+        let mut e2 = e.clone();
+        for _ in 0..4 {
+            e2.push_gap(std::time::Duration::from_millis(800));
+        }
+        assert_eq!(hold_window(&e2), std::time::Duration::from_millis(1500));
+        // A gap past SLOT_GAP_IGNORE is a new engagement: not recorded.
+        let before = e2.gaps_len;
+        state.slot_reserve.lock_or_recover().insert(k.clone(), e2);
+        note_follow_up(state.as_ref(), &k, c + SLOT_GAP_IGNORE + std::time::Duration::from_secs(30));
+        assert_eq!(state.slot_reserve.lock_or_recover()[&k].gaps_len, before);
     }
 
     #[test]
-    fn reserve_window_tracks_the_sessions_own_turnaround() {
-        // Nothing measured: the reference-fleet default.
-        assert_eq!(reserve_window(0.0), SLOT_RESERVE);
-        // 1.5x the decaying worst gap, clamped to the bounds.
-        assert_eq!(reserve_window(2_000.0), std::time::Duration::from_secs(3));
-        assert_eq!(reserve_window(1.0), SLOT_RESERVE_MIN);
-        assert_eq!(reserve_window(60_000.0), SLOT_RESERVE_MAX);
+    fn windows_track_the_sessions_own_turnaround() {
+        let at = std::time::Instant::now();
+        let with = |gaps: &[u64]| {
+            let mut e = SlotReserve::new(at);
+            for g in gaps {
+                e.push_gap(std::time::Duration::from_millis(*g));
+            }
+            e
+        };
+        // Nothing measured: the reference-fleet default for both.
+        assert_eq!(reorder_window(&with(&[])), SLOT_RESERVE);
+        assert_eq!(hold_window(&with(&[])), SLOT_RESERVE);
+        // Reorder: 1.5x the worst gap, clamped 2..30 s.
+        assert_eq!(reorder_window(&with(&[2_000])), std::time::Duration::from_secs(3));
+        assert_eq!(reorder_window(&with(&[1])), SLOT_RESERVE_MIN);
+        assert_eq!(reorder_window(&with(&[60_000])), SLOT_RESERVE_MAX);
+        // Hold: 1.5x the p80 gap, clamped 1..10 s. One 3-minute build among
+        // fast turns does not stretch the hold (it does stretch the reorder).
+        let mostly_fast = with(&[400, 500, 600, 700, 800, 400, 500, 600, 700, 180_000]);
+        assert_eq!(hold_window(&mostly_fast), std::time::Duration::from_millis(1050));
+        assert_eq!(reorder_window(&mostly_fast), SLOT_RESERVE_MAX);
+        assert_eq!(hold_window(&with(&[100])), SLOT_HOLD_MIN);
+        assert_eq!(hold_window(&with(&[60_000])), SLOT_HOLD_MAX);
+        // The ring keeps only the last SLOT_GAP_RING gaps.
+        let mut e = with(&[60_000]);
+        for _ in 0..SLOT_GAP_RING {
+            e.push_gap(std::time::Duration::from_millis(200));
+        }
+        assert_eq!(e.gap_pct(100), Some(std::time::Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn holds_count_against_everyone_but_their_session() {
+        let owner = key("owner", "m");
+        let other = key("other", "m");
+        let now = std::time::Instant::now();
+        let mut table = HashMap::new();
+        let mut e = SlotReserve::new(now);
+        e.hold = Some(SlotHold {
+            backend_url: "http://a".into(),
+            model_key: Some("m".into()),
+            until: now + std::time::Duration::from_secs(2),
+        });
+        table.insert(owner.clone(), e);
+        let mut gone = SlotReserve::new(now);
+        gone.hold = Some(SlotHold {
+            backend_url: "http://a".into(),
+            model_key: None,
+            until: now - std::time::Duration::from_millis(1),
+        });
+        table.insert(key("gone", "m"), gone);
+        let (live, expired) = live_holds(&mut table, now);
+        assert_eq!((live.len(), expired), (1, 1), "the expired hold is dropped");
+        assert!(table[&key("gone", "m")].hold.is_none());
+        assert_eq!(held_for_others(&live, "http://a", Some(&other), Some("m")), (1, 1));
+        assert_eq!(held_for_others(&live, "http://a", None, Some("x")), (1, 0));
+        assert_eq!(held_for_others(&live, "http://a", Some(&owner), Some("m")), (0, 0));
+        assert_eq!(held_for_others(&live, "http://b", Some(&other), Some("m")), (0, 0));
+
+        // On a 4-slot backend with 3 running, a hold leaves no room for others.
+        let mut b = BackendStatus::new("http://a".into(), None, Vec::new());
+        b.active_requests = 3;
+        b.active_by_model.insert("m".into(), 3);
+        assert!(!backend_has_capacity_held(&b, Some("m"), 4, 4, 1, 1));
+        assert!(backend_has_capacity_held(&b, Some("m"), 4, 4, 0, 0));
+    }
+
+    #[test]
+    fn a_hold_needs_a_follow_up_and_a_prompt_worth_keeping() {
+        use crate::metrics::Finish;
+        let big = SLOT_HOLD_MIN_PROMPT_TOKENS;
+        assert!(hold_worthwhile(Priority::Normal, big, Some(Finish::ToolCalls)));
+        assert!(hold_worthwhile(Priority::Normal, big, None), "unknown finish holds");
+        assert!(!hold_worthwhile(Priority::Normal, big, Some(Finish::Stop)));
+        assert!(!hold_worthwhile(Priority::Normal, big - 1, Some(Finish::ToolCalls)));
+        assert!(!hold_worthwhile(Priority::Low, big, Some(Finish::ToolCalls)), "low never holds");
+    }
+
+    #[test]
+    fn reserve_slot_places_a_hold_until_the_follow_up_takes_it() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        let k = key("thread", "m");
+        assert!(reserve_slot(state.as_ref(), &k, Some(("http://a".into(), Some("m".into())))));
+        assert_eq!(holds_on(state.as_ref(), "http://a"), 1);
+        assert!(next_hold_expiry(state.as_ref()).is_some());
+        // The follow-up dispatches: the hold was live, and is released.
+        assert!(note_follow_up(state.as_ref(), &k, std::time::Instant::now()));
+        assert_eq!(holds_on(state.as_ref(), "http://a"), 0);
+        // No hold requested: only the reorder bookkeeping.
+        assert!(!reserve_slot(state.as_ref(), &k, None));
+        // Past the consecutive-win cap the slot goes to the fair order.
+        state.slot_reserve.lock_or_recover().get_mut(&k).unwrap().chain = SLOT_RESERVE_CHAIN;
+        assert!(!reserve_slot(state.as_ref(), &k, Some(("http://a".into(), None))));
+    }
+
+    #[test]
+    fn load_tracker_averages_busy_slots_over_the_window() {
+        let t0 = std::time::Instant::now();
+        let mut t = LoadTracker::new(t0);
+        let min = |m: u64| t0 + std::time::Duration::from_secs(m * 60);
+        // 3 slots busy for the first 10 minutes, then 1 for 20 minutes.
+        t.set(t0, 3);
+        t.set(min(10), 1);
+        let avg = t.avg(min(30));
+        assert!((avg - (3.0 * 10.0 + 1.0 * 20.0) / 30.0).abs() < 1e-6, "{avg}");
+        // Ten minutes later the busy start has slid out of the window.
+        let avg = t.avg(min(40));
+        assert!((avg - 1.0).abs() < 1e-6, "{avg}");
+        // A young tracker averages over its own life, not 30 minutes.
+        let mut y = LoadTracker::new(t0);
+        y.set(t0, 2);
+        assert!((y.avg(min(5)) - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_admission_follows_the_session_state() {
+        let k = key("bg", "m");
+        let now = std::time::Instant::now();
+        let mut table = HashMap::new();
+        assert_eq!(low_admission(&table, &k, now), LowAdmission::Gate);
+        table.insert(
+            k.clone(),
+            LowSession::Admitted { backend_url: "http://a".into(), last_seen: now },
+        );
+        assert_eq!(low_admission(&table, &k, now), LowAdmission::Admitted("http://a".into()));
+        // An admission idles out.
+        assert_eq!(low_admission(&table, &k, now + LOW_ADMIT_IDLE), LowAdmission::Gate);
+        table.insert(k.clone(), LowSession::Evicted { at: now });
+        assert_eq!(low_admission(&table, &k, now), LowAdmission::Parked);
+        assert_eq!(
+            low_admission(&table, &k, now + LOW_EVICT_COOLDOWN),
+            LowAdmission::Gate,
+            "after the cooldown the gate decides again"
+        );
+    }
+
+    #[test]
+    fn low_gate_needs_a_quiet_backend_now_and_over_the_half_hour() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        // Unknown backend, nothing busy: open.
+        assert!(low_gate_open(state.as_ref(), "http://a", 0));
+        assert!(low_gate_open(state.as_ref(), "http://a", 1));
+        assert!(!low_gate_open(state.as_ref(), "http://a", LOW_MAX_ACTIVE));
+        // Busy on average (3 slots for the tracker's whole life): closed even
+        // with nothing running this instant.
+        let t0 = std::time::Instant::now() - std::time::Duration::from_secs(600);
+        let mut t = LoadTracker::new(t0);
+        t.set(t0, 3);
+        t.set(std::time::Instant::now(), 0);
+        state.backend_load.lock_or_recover().insert("http://a".into(), t);
+        assert!(!low_gate_open(state.as_ref(), "http://a", 0));
+    }
+
+    #[test]
+    fn eviction_hits_admitted_low_sessions_on_the_wanted_backends_only() {
+        let state = new_test_state(vec!["http://127.0.0.1:9".into()]);
+        let now = std::time::Instant::now();
+        {
+            let mut low = state.low_sessions.lock_or_recover();
+            low.insert(key("a", "m"), LowSession::Admitted { backend_url: "http://a".into(), last_seen: now });
+            low.insert(key("b", "m"), LowSession::Admitted { backend_url: "http://b".into(), last_seen: now });
+            low.insert(key("w", "m"), LowSession::Waiting { since: now });
+        }
+        assert_eq!(evict_low_sessions(state.as_ref(), &["http://a"]), 1);
+        let low = state.low_sessions.lock_or_recover();
+        assert!(matches!(low[&key("a", "m")], LowSession::Evicted { .. }));
+        assert!(matches!(low[&key("b", "m")], LowSession::Admitted { .. }));
+        assert!(matches!(low[&key("w", "m")], LowSession::Waiting { .. }));
+    }
+
+    #[test]
+    fn a_low_session_request_never_ages_into_normal() {
+        let now = std::time::Instant::now();
+        let mut t = task_with(Priority::Low);
+        t.queued_at = now - LOW_AGING;
+        assert_eq!(effective_priority(&t, now), Priority::Normal, "session-less low still ages");
+        t.session_key = Some(key("bg", "m"));
+        assert_eq!(effective_priority(&t, now), Priority::Low, "the gate decides, not aging");
+    }
+
+    #[test]
+    fn a_big_new_prompt_gives_way_for_a_bounded_number_of_passes() {
+        let mut conv_cache = HashMap::new();
+        let mut t = task_with(Priority::Normal);
+        t.session_key = Some(key("new", "m"));
+        t.body = Bytes::from(vec![b' '; (NEW_BIG_PROMPT_TOKENS * 4) as usize]);
+        assert!(defer_new_big(&t, &conv_cache));
+        // Small prompts and `top` never wait.
+        let mut small = task_with(Priority::Normal);
+        small.session_key = Some(key("new", "m"));
+        assert!(!defer_new_big(&small, &conv_cache));
+        let mut top = task_with(Priority::Top);
+        top.body = t.body.clone();
+        assert!(!defer_new_big(&top, &conv_cache));
+        // A conversation with a cache record is not new.
+        conv_cache.insert(
+            (key("new", "m"), "http://a".to_string()),
+            ConvCache {
+                hit_pct: 90,
+                at: std::time::Instant::now(),
+                turns: 1,
+                inc_tok: None,
+                waste_secs: 0.0,
+                waste_events: 0,
+            },
+        );
+        assert!(!defer_new_big(&t, &conv_cache));
+        conv_cache.clear();
+        // The yield budget bounds the wait.
+        t.cache_passes = CACHE_HOLD_PASSES;
+        assert!(!defer_new_big(&t, &conv_cache));
+    }
+
+    /// Enqueue a chat request for `model` from `session` under `user`.
+    fn enqueue_session(
+        state: &Arc<AppState>,
+        user: &str,
+        session: &SessionKey,
+        priority: Priority,
+        rid: u64,
+    ) -> mpsc::Receiver<ResponsePart> {
+        let (tx, rx) = mpsc::channel(32);
+        let mut t = task_with(priority);
+        t.responder = tx;
+        t.rid = rid;
+        t.session_key = Some(session.clone());
+        t.body = Bytes::from(r#"{"model":"m","messages":[]}"#);
+        state.queues.lock().unwrap().entry(user.to_string()).or_default().push_back(t);
+        state.notify.notify_one();
+        rx
+    }
+
+    fn queued_rids(state: &Arc<AppState>) -> Vec<u64> {
+        let mut r: Vec<u64> = state
+            .queues
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|q| q.iter().map(|t| t.rid))
+            .collect();
+        r.sort();
+        r
+    }
+
+    /// The incident fix end to end: a one-slot backend whose slot is held for
+    /// a session mid-cycle does not go to another session's request; the
+    /// owner's follow-up takes it the moment it arrives, and the other request
+    /// runs after.
+    #[tokio::test]
+    async fn a_held_slot_waits_for_its_session() {
+        let mock = spawn_mock_backend(r#"{"data":[{"id":"m"}]}"#, None).await;
+        let state = new_test_state_cap(vec![mock.0.clone()], 1);
+        openai_backend_state(&mut state.backends.lock().unwrap()[0], &["m"]);
+        let owner = key("owner", "m");
+        let other = key("other", "m");
+        assert!(reserve_slot(state.as_ref(), &owner, Some((mock.0.clone(), Some("m".into())))));
+
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let _rx_other = enqueue_session(&state, "dm", &other, Priority::Normal, 2);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(queued_rids(&state), vec![2], "the held slot did not go to another session");
+        assert_eq!(state.backends.lock().unwrap()[0].processed_count, 0);
+
+        // The owner's follow-up arrives (same client queue, behind the other).
+        let _rx_owner = enqueue_session(&state, "dm", &owner, Priority::Normal, 3);
+        let served = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if state.backends.lock().unwrap()[0].processed_count >= 2 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(served.is_ok(), "both requests were served");
+        assert!(queued_rids(&state).is_empty());
+        worker.abort();
+        mock.1.abort();
+    }
+
+    /// An evicted low session is parked: a free backend does not run it.
+    #[tokio::test]
+    async fn an_evicted_low_session_stays_parked() {
+        let mock = spawn_mock_backend(r#"{"data":[{"id":"m"}]}"#, None).await;
+        let state = new_test_state_cap(vec![mock.0.clone()], 4);
+        openai_backend_state(&mut state.backends.lock().unwrap()[0], &["m"]);
+        let bg = key("bg", "m");
+        state
+            .low_sessions
+            .lock_or_recover()
+            .insert(bg.clone(), LowSession::Evicted { at: std::time::Instant::now() });
+        let worker = tokio::spawn(run_worker(state.clone()));
+        let _rx_low = enqueue_session(&state, "sched", &bg, Priority::Low, 7);
+        // A fresh low session on the same quiet backend is admitted meanwhile.
+        let fresh = key("fresh", "m");
+        let _rx_fresh = enqueue_session(&state, "sched2", &fresh, Priority::Low, 8);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(queued_rids(&state), vec![7], "only the evicted session waits");
+        assert!(matches!(
+            state.low_sessions.lock_or_recover().get(&fresh),
+            Some(LowSession::Admitted { .. })
+        ));
+        worker.abort();
+        mock.1.abort();
     }
 
     #[test]
