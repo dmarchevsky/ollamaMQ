@@ -3,10 +3,17 @@
 All notable changes to this fork of [ollamaMQ](https://github.com/Chleba/ollamaMQ)
 since upstream `v0.5.0`.
 
-## Unreleased
+## v0.32.0 — 2026-12-09
 
 ### Added
 
+- **`low` priority — a scheduled-work lane below normal**: `X-Session-Priority: low`
+  queues a conversation last inside its own client and defers it between clients —
+  a low-fronted client is dispatched only when no other client waits with normal-or-above
+  work it can run, so background jobs fill free capacity and never cost a normal request
+  a turn. A `low` task waiting 30 minutes is scheduled as `normal`, so it cannot starve;
+  the claim survives every `settings.client_priority` mode (deference is not privilege),
+  and the pin API and dashboard learn the level (slate `▽`, cycle normal → high → top → low).
 - **OpenSpec baseline (documentation only, no runtime change)**: `openspec/specs/` now
   describes the system's current behavior as 65 verified requirements across ten
   capabilities — core proxy: `request-api` (routes, proxy-key auth, aggregated listings,

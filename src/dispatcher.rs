@@ -1050,9 +1050,15 @@ impl SessionKey {
 /// else follows; `High` is first inside its own client and cannot affect anyone
 /// else's place; `Top` is first on the whole board, is never held back by the
 /// cache hold-back and may run one request over a backend's slot count to stay
-/// on the backend that holds its context. Ordering follows declaration order.
+/// on the backend that holds its context. `Low` is the mirror of `High`: last
+/// inside its own client, and between clients it takes a turn only once no
+/// other client waits with a normal-or-above task that can route — scheduled
+/// work fills free capacity, it never costs anyone a turn. After [`LOW_AGING`]
+/// of waiting a low task is scheduled as `Normal`, so it cannot starve.
+/// Ordering follows declaration order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
+    Low,
     #[default]
     Normal,
     High,
@@ -1066,6 +1072,7 @@ impl Priority {
         match v.map(str::trim).map(str::to_ascii_lowercase) {
             Some(s) if s == "top" => Priority::Top,
             Some(s) if s == "high" => Priority::High,
+            Some(s) if s == "low" => Priority::Low,
             _ => Priority::Normal,
         }
     }
@@ -1073,6 +1080,7 @@ impl Priority {
     /// Name as it travels in the API and the UI payload.
     pub fn as_str(&self) -> &'static str {
         match self {
+            Priority::Low => "low",
             Priority::Normal => "normal",
             Priority::High => "high",
             Priority::Top => "top",
@@ -1081,6 +1089,7 @@ impl Priority {
 
     pub fn from_name(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Priority::Low),
             "normal" => Some(Priority::Normal),
             "high" => Some(Priority::High),
             "top" => Some(Priority::Top),
@@ -1176,6 +1185,11 @@ const CACHE_GRACE: usize = 2;
 /// A cache-cold front request yields at most this many cache-hot dispatches
 /// before it goes regardless — the fairness bound on [`cold_hold`].
 const CACHE_HOLD_PASSES: u8 = 16;
+
+/// A `low` task that has waited this long is scheduled as `Normal`: the
+/// starvation guard on [`Priority::Low`]'s between-client deference, bounding
+/// the worst-case wait for scheduled work under sustained normal traffic.
+const LOW_AGING: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// The last measured prefill hit at or above this keeps a conversation in
 /// front: its prefix is resident and its next turn is nearly free.
@@ -1888,7 +1902,8 @@ fn redact_log_header(headers: &HeaderMap) -> bool {
 /// can also hold a session down at `Normal`), else what the client claimed
 /// (`X-Session-Priority`), capped by `settings.client_priority` and refused
 /// outright for unauthenticated traffic — a keyless client gets no say in the
-/// order everyone else queues in.
+/// order everyone else queues in. The cap only strips *jumping* privileges, so
+/// a `low` claim — deference, not privilege — passes every mode untouched.
 pub fn resolve_priority(
     state: &AppState,
     headers: &HeaderMap,
@@ -1908,8 +1923,10 @@ pub fn resolve_priority(
             .get("x-session-priority")
             .and_then(|v| v.to_str().ok()),
     );
-    if claimed == Priority::Normal {
-        return Priority::Normal;
+    // Neither ordinary traffic nor a request to be *last* needs the cap: the
+    // cap exists to stop a client jumping the order, and `low` never jumps.
+    if claimed == Priority::Normal || claimed == Priority::Low {
+        return claimed;
     }
     match crate::config::ClientPriority::from_u8(
         state.client_priority.load(std::sync::atomic::Ordering::Relaxed),
@@ -1924,10 +1941,51 @@ pub fn resolve_priority(
 
 /// The request a client would actually run next: the highest-priority queued
 /// one, and the earliest of those. Priority reorders **inside** a client only —
-/// between clients the fair order is untouched, which is what keeps one loud
-/// client's `high` session from costing anyone else a turn.
+/// between clients the fair order is untouched (the one exception: a client
+/// whose next task is effectively `low` waits behind the whole fair rotation,
+/// see [`low_tier_split`]), which is what keeps one loud client's `high`
+/// session from costing anyone else a turn.
 fn next_pos(q: &VecDeque<Task>) -> Option<usize> {
     (0..q.len()).max_by_key(|&p| (q[p].priority, std::cmp::Reverse(p)))
+}
+
+/// The priority a task is **scheduled** at: `low` until [`LOW_AGING`] has passed
+/// since it was queued, then `Normal` again. Only order comparisons use this;
+/// display, logs and the API keep the declared level.
+fn effective_priority(t: &Task, now: std::time::Instant) -> Priority {
+    if t.priority == Priority::Low && now.duration_since(t.queued_at) >= LOW_AGING {
+        Priority::Normal
+    } else {
+        t.priority
+    }
+}
+
+/// True when the client's next task runs at `low` and has not aged into a
+/// normal turn yet (see [`LOW_AGING`]).
+fn front_is_low(
+    user: &str,
+    queues: &HashMap<String, VecDeque<Task>>,
+    now: std::time::Instant,
+) -> bool {
+    next_task(queues.get(user)).is_some_and(|t| effective_priority(t, now) == Priority::Low)
+}
+
+/// Split the not-yet-placed clients of the fair rotation into the fair tier and
+/// the `low` tier: a client sits in the low tier while its next task is
+/// effectively `low`, and is dispatched only after every fair-tier candidate
+/// had (and lost) its turn this round — free capacity it soaks up, never a
+/// normal task's turn. Input order stands within each tier, so the caller's
+/// load-sorted fairness carries into both.
+fn low_tier_split(
+    active_users: &[String],
+    queues: &HashMap<String, VecDeque<Task>>,
+    placed: &[usize],
+    now: std::time::Instant,
+) -> (Vec<usize>, Vec<usize>) {
+    let pending = (0..active_users.len()).filter(|&i| !placed.contains(&i));
+    let (low, fair): (Vec<usize>, Vec<usize>) =
+        pending.partition(|&i| front_is_low(&active_users[i], queues, now));
+    (fair, low)
 }
 
 /// [`next_pos`] as the task itself.
@@ -3287,34 +3345,40 @@ pub async fn run_worker(state: Arc<AppState>) {
                 // Build candidate order: a `top` session first on the whole
                 // board (it outranks even a VIP client — that is the point of
                 // `top`), then VIP, then boost on every other turn, then
-                // fair-share round-robin over the rest. The order is
+                // fair-share round-robin over the rest, and behind all of it
+                // the clients whose next turn is `low` (see [`low_tier_split`]).
+                // The order is
                 // a permutation of `active_users` held as indices — it used to
                 // be built by cloning the user ids into two more Vec<String>
                 // and de-duplicating with O(n) string comparisons.
                 let mut order: Vec<usize> = Vec::with_capacity(active_users.len());
                 let position_of = |name: &String| active_users.iter().position(|u| u == name);
+                let eff_now = std::time::Instant::now();
                 for ui in (0..active_users.len()).filter(|&i| {
                     next_task(queues.get(&active_users[i])).is_some_and(|t| t.priority == Priority::Top)
                 }) {
                     order.push(ui);
                 }
+                // A VIP/boost client whose only waiting work is `low` keeps no
+                // privilege from that: elevating it would put scheduled work
+                // over a stranger's normal turn.
                 if let Some(i) = vip.as_ref().and_then(position_of)
                     && !order.contains(&i)
+                    && !front_is_low(&active_users[i], &queues, eff_now)
                 {
                     order.push(i);
                 }
                 if counter.is_multiple_of(2)
                     && let Some(i) = boost.as_ref().and_then(position_of)
                     && !order.contains(&i)
+                    && !front_is_low(&active_users[i], &queues, eff_now)
                 {
                     order.push(i);
                 }
                 if current_idx >= active_users.len() {
                     current_idx = 0;
                 }
-                let rest: Vec<usize> = (0..active_users.len())
-                    .filter(|i| !order.contains(i))
-                    .collect();
+                let (rest, low_tail) = low_tier_split(&active_users, &queues, &order, eff_now);
                 current_idx += 1;
                 if !rest.is_empty() {
                     let start = current_idx % rest.len();
@@ -3382,6 +3446,19 @@ pub async fn run_worker(state: Arc<AppState>) {
                     order.extend(hot);
                     order.extend(cold);
                 }
+                // The `low` tier goes last — it takes a turn only when every
+                // fair-tier candidate above produced nothing routable this
+                // round — rotated among itself so low clients stay fair to
+                // each other.
+                if !low_tail.is_empty() {
+                    let start = current_idx % low_tail.len();
+                    order.extend(
+                        low_tail[start..]
+                            .iter()
+                            .copied()
+                            .chain(low_tail[..start].iter().copied()),
+                    );
+                }
 
                 let limits = state.model_limits.lock_or_recover();
 
@@ -3394,14 +3471,18 @@ pub async fn run_worker(state: Arc<AppState>) {
                     let user_id = &active_users[ui];
                     let queue_len = queues.get(user_id).map(|q| q.len()).unwrap_or(0);
                     // Inside one client the highest-priority request goes
-                    // first; among equals the queue order stands (the sort is
-                    // stable). `pos` stays the queue index, so the pin lookup
-                    // above and the removal below still line up with it.
+                    // first (an aged `low` counts as normal here, see
+                    // [`effective_priority`]); among equals the queue order
+                    // stands (the sort is stable). `pos` stays the queue index,
+                    // so the pin lookup above and the removal below still line
+                    // up with it.
                     let mut positions: Vec<usize> = (0..queue_len).collect();
                     if queue_len > 1
                         && let Some(q) = queues.get(user_id)
                     {
-                        positions.sort_by_key(|&p| std::cmp::Reverse(q[p].priority));
+                        positions.sort_by_key(|&p| {
+                            std::cmp::Reverse(effective_priority(&q[p], eff_now))
+                        });
                     }
                     for pos in positions {
                         let task_ref = match queues.get(user_id).and_then(|q| q.get(pos)) {
@@ -5816,6 +5897,74 @@ mod tests {
         assert!(!backend_has_capacity(&b, Some("m"), 5, 1)); // global cap binds first
     }
 
+    /// The wiring proof for the `low` tier: with the only routable work
+    /// waiting in the low tier while a normal-fronted client waits on work no
+    /// backend can route, the scheduled task still dispatches — free capacity
+    /// is taken, and the normal task (whose fail-fast cannot fire before its
+    /// 1 s `stuck_timeout`) is still waiting when it does.
+    #[tokio::test]
+    async fn low_task_runs_when_the_normal_front_cannot_route() {
+        let (url, calls) = spawn_recording_backend().await;
+        let state = new_test_state(vec![url]);
+        arm_ollama_backend(&state, None);
+
+        let mk = |model: &str, prio: Priority, responder: mpsc::Sender<ResponsePart>| Task {
+            kind: None,
+            link: None,
+            method: Method::POST,
+            queue_ms: crate::convlog::now_unix_millis(),
+            conv_key: format!("{model}·1"),
+            tools: vec![],
+            path: "/api/chat".into(),
+            headers: HeaderMap::new(),
+            body: Bytes::from(format!(r#"{{"model":"{model}","messages":[]}}"#)),
+            responder,
+            requested_model: Some(model.to_string()),
+            stuck_warned: false,
+            cache_passes: 0,
+            queued_at: std::time::Instant::now(),
+            key_label: None,
+            session_key: None,
+            session_label: None,
+            priority: prio,
+            rid: 1,
+            redact_text: false,
+        };
+        let (tx, mut rx) = mpsc::channel(32);
+        let (ntx, _nrx) = mpsc::channel(32);
+        {
+            let mut queues = state.queues.lock_or_recover();
+            queues
+                .entry("loud".to_string())
+                .or_default()
+                .push_back(mk("missing-model", Priority::Normal, ntx));
+            queues
+                .entry("sched".to_string())
+                .or_default()
+                .push_back(mk("llama3", Priority::Low, tx));
+        }
+
+        let worker = tokio::spawn(run_worker(state.clone()));
+
+        // Well inside the loud task's 1 s fail-fast: the low dispatch can only
+        // come from the candidate order actually containing the low tier.
+        let part = tokio::time::timeout(std::time::Duration::from_millis(750), rx.recv())
+            .await
+            .expect("the low task never dispatched while the normal front waited")
+            .expect("responder closed");
+        match part {
+            ResponsePart::Status(status, _) => assert_eq!(status, StatusCode::OK),
+            _ => panic!("expected Status(200), got another part"),
+        }
+        let chat = calls
+            .lock_or_recover()
+            .iter()
+            .filter(|(p, _)| p == "/api/chat")
+            .count();
+        assert_eq!(chat, 1, "only the low task reached the backend");
+        worker.abort();
+    }
+
     #[tokio::test]
     async fn stuck_request_fails_fast_with_503() {
         // Backend that can never serve the requested model (nothing listens).
@@ -7918,6 +8067,12 @@ mod tests {
             (ClientPriority::Intra, "top", Priority::High),
             (ClientPriority::Global, "high", Priority::High),
             (ClientPriority::Global, "top", Priority::Top),
+            // `low` is deference, not privilege: the cap never upgrades it, so
+            // it passes every mode — scheduled work keeps its lane even when
+            // the deployment tells clients their claims are ignored.
+            (ClientPriority::Off, "low", Priority::Low),
+            (ClientPriority::Intra, "low", Priority::Low),
+            (ClientPriority::Global, "low", Priority::Low),
             // Anything unrecognised is ordinary traffic, as is no header at all.
             (ClientPriority::Global, "please", Priority::Normal),
             (ClientPriority::Global, "", Priority::Normal),
@@ -7941,6 +8096,71 @@ mod tests {
     }
 
     #[test]
+    fn next_task_orders_normal_before_low_inside_a_queue() {
+        let mut q: VecDeque<Task> = VecDeque::new();
+        q.push_back(task_with(Priority::Low));
+        q.push_back(task_with(Priority::Normal));
+        assert_eq!(
+            next_task(Some(&q)).unwrap().priority,
+            Priority::Normal,
+            "a later normal task outranks an earlier low one"
+        );
+        // Among lows the earlier entry stands: FIFO order inside the level.
+        let mut q2: VecDeque<Task> = VecDeque::new();
+        q2.push_back(task_with(Priority::Low));
+        q2.push_back(task_with(Priority::Low));
+        assert_eq!(next_pos(&q2), Some(0), "the earliest low goes first");
+    }
+
+    #[test]
+    fn an_aged_low_task_takes_a_normal_turn() {
+        let now = std::time::Instant::now();
+        let fresh = task_with(Priority::Low);
+        assert_eq!(
+            effective_priority(&fresh, now),
+            Priority::Low,
+            "a fresh low task defers"
+        );
+        let mut aged = task_with(Priority::Low);
+        aged.queued_at = now - LOW_AGING;
+        assert_eq!(
+            effective_priority(&aged, now),
+            Priority::Normal,
+            "after LOW_AGING the task is scheduled as normal — no starvation"
+        );
+        assert_eq!(
+            effective_priority(&task_with(Priority::High), now),
+            Priority::High,
+            "aging touches no other level"
+        );
+    }
+
+    #[test]
+    fn low_tasks_yield_to_normal_turns_across_clients() {
+        let active: Vec<String> = vec!["sched".into(), "user".into()];
+        let mut queues: HashMap<String, VecDeque<Task>> = HashMap::new();
+        queues.insert("sched".into(), std::iter::once(task_with(Priority::Low)).collect());
+        queues.insert("user".into(), std::iter::once(task_with(Priority::Normal)).collect());
+        let now = std::time::Instant::now();
+        let (fair, low) = low_tier_split(&active, &queues, &[], now);
+        assert_eq!(fair, vec![1], "the normal-fronted client keeps its fair turn");
+        assert_eq!(
+            low, vec![0],
+            "the low-fronted client waits behind the whole rotation"
+        );
+        // An aged low task rejoins the fair tier: the deference is bounded.
+        let mut aged = task_with(Priority::Low);
+        aged.queued_at = now - LOW_AGING;
+        queues.insert("sched".into(), std::iter::once(aged).collect());
+        let (fair, low) = low_tier_split(&active, &queues, &[], now);
+        assert_eq!(fair, vec![0, 1], "aged low queues as normal, in load order");
+        assert!(low.is_empty());
+        // Already-placed clients (top/vip) are not re-split.
+        let (fair, low) = low_tier_split(&active, &queues, &[1], now);
+        assert_eq!((fair.as_slice(), low.as_slice()), ([0].as_ref(), [].as_ref()));
+    }
+
+    #[test]
     fn an_operator_pin_outranks_the_clients_claim_in_both_directions() {
         let state = new_test_state(vec!["http://127.0.0.1:11434".into()]);
         state
@@ -7953,6 +8173,8 @@ mod tests {
             Priority::Top,
             "no pin yet"
         );
+        // The wire name the pin endpoint parses (POST {"level":"low"}).
+        assert_eq!(Priority::from_name("low"), Some(Priority::Low));
         // Holding a conversation down at `normal` is a pin too: the claim dies.
         state.session_pins.lock_or_recover().insert(
             k.tag(),
@@ -7965,6 +8187,19 @@ mod tests {
             resolve_priority(&state, &loud, true, Some(&k)),
             Priority::Normal,
             "pinned down"
+        );
+        // A `low` pin holds even a `top` claim down to the scheduled lane.
+        state.session_pins.lock_or_recover().insert(
+            k.tag(),
+            SessionPin {
+                level: Priority::Low,
+                since: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(
+            resolve_priority(&state, &loud, true, Some(&k)),
+            Priority::Low,
+            "pinned down to the scheduled lane"
         );
         // Another conversation is untouched by this pin.
         assert_eq!(

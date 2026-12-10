@@ -66,7 +66,7 @@ session id, shown as `#a3f19c`). Two headers ride along with it:
 |---|---|
 | `X-Session-Id` | the conversation id — also what sticky routing keys on |
 | `X-Session-Name` | a readable label for it, shown as `#refactor-auth` |
-| `X-Session-Priority` | `high` or `top`: how far this conversation jumps the queue |
+| `X-Session-Priority` | `low`, `high` or `top`: how far this conversation jumps the queue |
 
 The **label is display text only**. It never enters the session key, so renaming a session
 mid-conversation cannot re-key it and throw away its backend affinity (the same trap as a
@@ -75,10 +75,11 @@ compaction rewriting the history). It is kept to 64 characters of letters, digit
 shown in Activity, in the request log and on the run rows. A conversation with no label is
 shown by its tag, as before.
 
-Three levels, no numeric weights:
+Four levels, no numeric weights:
 
 | level | what it does |
 |---|---|
+| `low` | the scheduled-work lane: last **inside its own client's queue**, and between clients it takes a turn only when no other client waits with normal-or-above work it can run — background jobs fill free capacity and never cost a normal request a turn. After **30 minutes** waiting it is scheduled as `normal`, so it can never starve; it buys none of `top`'s privileges. One consequence: a `low` request no backend can serve at all only fails fast once its turn in the waiting order arrives — under sustained load up to that 30-minute window |
 | `normal` | the fair order everything else queues in |
 | `high` | first **inside its own client's queue** — no other client moves, so one busy user cannot starve another |
 | `top` | first on the whole board: considered before the VIP client, never held back by the cache hold-back (and not charged against its yield budget), and allowed **one** extra dispatch on the backend its conversation is warm on when that backend is otherwise full — never a second |
@@ -94,10 +95,12 @@ How far a client's own claim reaches, by `settings.client_priority`:
 | `self` | `high`; a `top` claim is clamped to `high` |
 | `global` *(default)* | `high` and `top` |
 
-Two limits hold in every mode: the header counts only for **authenticated** requests (an API
+Three limits hold in every mode: the header counts only for **authenticated** requests (an API
 key) — a keyless `ip_identity` request never gets a say in the order everyone else waits in —
-and an operator pin always beats the client's claim, in both directions, including holding a
-session down at `normal`. `global` means what it says: any client holding an API key can put
+an operator pin always beats the client's claim, in both directions, including holding a
+session down at `normal`, and a `low` claim is never clamped: the cap strips *jumping*
+privileges, and stepping aside is not one — so a scheduled client's `low` survives even
+`off`. `global` means what it says: any client holding an API key can put
 itself first on the shared board, so on a proxy shared between tenants `self` — or `off`, and
 pin the sessions you actually care about — is the safer setting.
 
@@ -105,13 +108,14 @@ The operator sets it from three places, never from `appconf.yaml` (a pin is live
 configuration):
 
 - **Web** — the icon beside a session *is* the control: clicking it cycles
-  normal → high → top → normal (`▲` violet = top, `△` berry = high, grey `○` =
+  normal → high → top → low → normal (`▲` violet = top, `△` berry = high,
+  slate `▽` = low, grey `○` =
   nothing yet — every live conversation carries one in its Details header, on
   any screen width). The status line counts the conversations sitting above
-  normal, and the Filters modal can show only those.
-- **API** — `POST /ui/api/sessions/<tag>/priority` with `{"level":"top"}` (`high` and
+  normal (low is deliberately not counted), and the Filters modal can show only those.
+- **API** — `POST /ui/api/sessions/<tag>/priority` with `{"level":"top"}` (`low`, `high` and
   `normal` too), same auth as everything under `/ui/api/`. `400` if the tag is not six hex
-  digits or the level is not one of the three.
+  digits or the level is not one of the four.
 
 A pin is keyed by the **tag** rather than by the conversation behind it, so it can be set the
 moment a session is visible — including while its very first request is still running, when

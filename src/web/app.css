@@ -25,11 +25,13 @@
   --compact-soft: #eceef2;
   --vip: #8a3ffc;
   --vip-soft: #f1e8ff;
-  /* The two priority levels. Deliberately two different hues and neither a stage
+  /* The priority levels. Deliberately different hues and neither a stage
      colour (blue waiting, amber prefill, teal decode, red error) nor a client
-     swatch: violet for `top`, berry for `high`, grey for "no priority yet". */
+     swatch: violet for `top`, berry for `high`, slate for `low` (recessive on
+     purpose — scheduled work), grey for "no priority yet". */
   --pri-top: #7c3aed;
   --pri-high: #b0185f;
+  --pri-low: #5b6472;
   --nav-bg: #161a22;
   --nav-text: #c3c9d4;
   --nav-active: #ffffff;
@@ -75,6 +77,7 @@
     --vip-soft: #261b3d;
     --pri-top: #b48cff;
     --pri-high: #f472b6;
+    --pri-low: #94a3b8;
     --nav-bg: #0b0d12;
     --c1: #22d3ee;   /* cyan  */
     --c2: #f472b6;   /* pink  */
@@ -202,6 +205,7 @@ tr.selected > td { background: var(--accent-soft); }
 .pri { cursor: default; font-weight: 700; }
 .pri.top { color: var(--pri-top); }
 .pri.high { color: var(--pri-high); }
+.pri.low { color: var(--pri-low); }
 .pri.normal { color: var(--faint); }
 .pri[data-action] { cursor: pointer; padding: 0 .18em; }
 .pri[data-action]:hover { text-decoration: underline; text-underline-offset: 2px; }

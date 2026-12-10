@@ -57,7 +57,7 @@ Model aliases and Olla-style paths (`/olla/openai/v1/...`) are covered in [Confi
 | `X-User-ID` | who a keyless request belongs to; without it the request queues as `ip-<address>` |
 | `X-Session-Id` | the conversation id, used by [sticky routing](scheduling.md#sticky-routing-session-affinity) |
 | `X-Session-Name` | a readable label for the conversation (`#refactor-auth`) |
-| `X-Session-Priority` | `high` or `top` — see [Session labels & priority](scheduling.md#session-labels--priority) |
+| `X-Session-Priority` | `low`, `high` or `top` — see [Session labels & priority](scheduling.md#session-labels--priority) |
 | `X-Redact-Log` | keep this request's text out of the conversation log (presence is the flag) — see [Request log](request-log.md) |
 | `X-Compaction`, `X-Compaction-Of` | mark a context-summarization call and name its conversation — see [Context compaction](scheduling.md#context-compaction) |
 

@@ -470,18 +470,19 @@ const logBits = () => {
  *  action rather than a button: a Details header is itself a button and cannot
  *  hold one. */
 const PRI = {
+  low: { g: '▽', tip: 'low — scheduled work, takes free capacity only — click to clear' },
   normal: { g: '○', tip: 'no priority — click to make it high' },
   high: { g: '△', tip: 'high — first inside its own client — click for top' },
-  top: { g: '▲', tip: 'top — first on the whole board — click to clear' },
+  top: { g: '▲', tip: 'top — first on the whole board — click for low' },
 };
-const priLevel = p => (p === 'high' || p === 'top') ? p : 'normal';
+const priLevel = p => (p === 'low' || p === 'high' || p === 'top') ? p : 'normal';
 /** The level a conversation runs at next: the operator's pin if it has one,
  *  otherwise the level the request being shown carried. */
 const priOf = o => (o.session && S.pins[o.session]) || priLevel(o.priority);
 /** Read-only glyph, for places with no room or no click target (graph lanes). */
 const priMark = o => { const l = priOf(o); const d = PRI[l];
   return `<span class="pri ${l}" title="${l} priority${S.pins[o.session] ? ' — pinned by you' : ''}">${d.g}</span>`; };
-/** The same glyph as the control that cycles normal → high → top → normal. */
+/** The same glyph as the control that cycles normal → high → top → low → normal. */
 const priCtl = (o, tag) => {
   const l = priOf(o), d = PRI[l], pinned = !!S.pins[tag];
   return tag
@@ -541,7 +542,7 @@ function drawFilters() {
     <div class="flist" id="f-bk-list">${bk.map(l => fchk(f.backends, l, bkCell(l))).join('')}</div>`);
   setHTML($('#f-models'), `${flhead('Models', 'f-md-list', f.models, md.length)}
     <div class="flist" id="f-md-list">${md.map(m => fchk(f.models, m, esc(m))).join('')}</div>`);
-  const pr = ['normal', 'high', 'top'];
+  const pr = ['normal', 'low', 'high', 'top'];
   setHTML($('#f-priority'), `${flhead('Priority', 'f-pr-list', f.priority, pr.length)}
     <div class="flist" id="f-pr-list">${pr.map(p => fchk(f.priority, p, `${p === 'normal' ? '' : `<span class="pri ${p}">${PRI[p].g}</span>`}${p}`)).join('')}</div>`);
 }
@@ -4437,7 +4438,7 @@ const actions = {
   'rp-save': () => rpSave(),
   'rp-delete': el => rpDelete(el.dataset.id),
   'session-pri': async el => {
-    const next = { normal: 'high', high: 'top', top: 'normal' }[el.dataset.pri] || 'high';
+    const next = { normal: 'high', high: 'top', top: 'low', low: 'normal' }[el.dataset.pri] || 'high';
     // act() re-polls, so the new badge shows up on its own.
     await act('POST', `sessions/${encodeURIComponent(el.dataset.tag)}/priority`,
       { level: next }, `Session priority set to ${next}`);

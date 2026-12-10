@@ -424,6 +424,7 @@
     { client: 'openwebui', model: 'Qwen3.8-27B', since: now - 9_000, pos: 1, backends: [1], est: 40_000, session: '7e04d2', label: 'gitlab-runner', prio: 'high' },
     { client: 'grafana-alerts', model: 'Gemma-4-E4B', since: now - 2_000, pos: 1, backends: [2], est: 800 },
     { client: 'n8n-agents', model: 'BGE-M3', since: now - 17_000, pos: 1, backends: [3], est: 5_000, session: 'b7c2d9', label: 'nightly-eval' },
+    { client: 'n8n-agents', model: 'BGE-M3', since: now - 50_000, pos: 2, backends: [3], est: 3_000, session: 'c9d4a1', label: 'sync-index', prio: 'low' },
     { client: 'anonymous', model: 'unknown', since: now - 6_000, pos: 1, backends: [], est: 1_200 },
   ];
   // Per backend over 15 minutes: requests, errors, first token p50/p95, gen tok/s, prefill tok/s.
@@ -654,7 +655,7 @@
         compactions: new Set(recent.filter(r => r.kind === 'compaction')
           .map(r => r.session ?? `rid:${r.rid}`)).size,
         pins: [['a3f19c', 'top'], ['7e04d2', 'high'], ['b7c2d9', 'top']],
-        priority_sessions: new Set([...demoRuns, ...demoQueue].filter(r => (r.prio || 'normal') !== 'normal').map(r => r.session || r.client)).size,
+        priority_sessions: new Set([...demoRuns, ...demoQueue].filter(r => ['high', 'top'].includes(r.prio || 'normal')).map(r => r.session || r.client)).size,
       },
       backends: be, clients: clientRows, queue, lanes, recent,
     };
