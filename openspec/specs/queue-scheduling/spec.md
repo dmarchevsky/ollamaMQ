@@ -4,6 +4,10 @@
 
 Who runs next: caller identity and per-client queues, fair-share dispatch, priority levels, memory and concurrency bounds, cache-aware ordering, and recognition of context-compaction calls.
 
+## Where it lives
+
+`src/dispatcher.rs` (priority ladder, `resolve_priority`, fair-share dispatch loop), `src/web.rs` (operator pin endpoint), `src/web/overview.rs` (status counters), `src/web/` front-end.
+
 ## Requirements
 
 ### Requirement: Per-client queues with identity fallback
@@ -40,7 +44,7 @@ Request bodies SHALL be capped per request by `settings.max_body_bytes` (default
 
 ### Requirement: Session priority levels
 
-`X-Session-Priority: high` SHALL move a conversation first inside its own client's queue only; `top` SHALL be considered first on the whole board and may take exactly one extra dispatch on a warm-but-full backend. Priority claims SHALL count only for authenticated requests, SHALL be clamped by `settings.client_priority`, and an operator pin SHALL beat the client's claim in both directions.
+`X-Session-Priority: high` SHALL move a conversation first inside its own client's queue only; `top` SHALL be considered first on the whole board and may take one extra dispatch on a warm-but-full backend; `low` SHALL queue last inside its own client and defer between clients. Priority claims SHALL count only for authenticated requests, SHALL be clamped by `settings.client_priority`, and an operator pin SHALL beat the client's claim in both directions.
 
 #### Scenario: high stays inside its own queue
 
@@ -51,6 +55,11 @@ Request bodies SHALL be capped per request by `settings.max_body_bytes` (default
 
 - **WHEN** a keyless (`ip-` identity) request sends `X-Session-Priority`
 - **THEN** the claim has no effect on the order others wait in
+
+#### Scenario: low lines up behind normal inside its client
+
+- **WHEN** one client queues a `low` task ahead of a normal task
+- **THEN** the normal task dispatches first
 
 ### Requirement: Fail-fast for unsatisfiable requests
 
@@ -111,3 +120,22 @@ The proxy SHALL recognize context-summarization calls by known client prompt sen
 
 - **WHEN** an attached compaction cold-prefills on a warm backend
 - **THEN** its prefill is excluded from that backend's cache-waste accounting
+
+### Requirement: Low priority defers to normal work
+
+A client whose next queued task is `low` SHALL be dispatched only when no other client waits with a normal-or-above task, or none of those can route at the moment. A `low` claim SHALL survive every `settings.client_priority` mode — it is deference, not privilege — and SHALL buy none of `top`'s privileges. A `low` task that has waited 30 minutes SHALL be scheduled as `normal`, so it can never starve.
+
+#### Scenario: scheduled work costs no one a turn
+
+- **WHEN** one client waits with `low` while another client waits with a normal task
+- **THEN** the normal client is dispatched first and the `low` task keeps waiting
+
+#### Scenario: low takes the free capacity
+
+- **WHEN** every waiting task of every other client cannot currently be routed (no eligible backend)
+- **THEN** the `low` task dispatches instead of leaving capacity idle
+
+#### Scenario: aged low takes a normal turn
+
+- **WHEN** a `low` task has been queued for 30 minutes
+- **THEN** it is scheduled as a `normal` task
