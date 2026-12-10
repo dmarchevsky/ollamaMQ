@@ -80,6 +80,10 @@ settings:
                                 #   self    high honoured; top clamped to high (a client may not
                                 #           jump other clients)
                                 #   global  high and top honoured anywhere (default)
+                                # A low claim (scheduled work: waits for free capacity, never
+                                # costs a normal request a turn; after 30 min waiting it is
+                                # scheduled as normal) is honoured in every mode — the cap only
+                                # strips jumping privileges, and deference is not a privilege.
                                 # Two limits in every mode: only authenticated clients (an API key)
                                 # get a say — keyless ip-<address> traffic never does — and a level
                                 # pinned in the UI or API always beats what the client claims.
