@@ -81,3 +81,58 @@ python3 cache_holdback_sim.py '<path>/ollamamq-requests.jsonl*' 800 40000
   halogen cache.
 - Single-backend replay only; multi-backend fleets interact through the
   affinity map, which the hold-back leaves untouched.
+
+## Slot hold + low gate — 2026-12-10 incident (`slot_hold_sim.py`)
+
+This replays one 4-slot backend from 07:10 to 07:50 PST on 2026-12-10, using the
+activity log (`srv/logs/ollamamq-activity.jsonl`). The window has 11 sessions and
+97 turns.
+- **Agents are closed-loop:** turn k+1 arrives the session's own logged gap after
+  turn k ends.
+- **The GPU is shared:** n busy slots each run at 1/n of solo speed (prefill
+  1750 tok/s, decode 60 tok/s).
+- **KV cache:** one LRU pool. The log does not record its size, so it is swept.
+  At 800k tokens, policy A reproduces what the log shows: about 10 full
+  re-prefills, and a p95 queue wait of about 200 s.
+
+Policies:
+- **A:** behaviour before this change.
+- **B:** A plus the slot hold.
+- **E:** B plus deferring large first prompts.
+- **C:** E plus the low session gate.
+
+| KV | policy | re-prefills | prefill s | wait mean | wait p95 | all done |
+|---|---|---|---|---|---|---|
+| 600k | A | 19 | 2528 | 64 s | 263 s | 4199 s |
+| 600k | B | 17 | 2334 | 64 s | 424 s | 3885 s |
+| 600k | E | 14 | 2090 | 51 s | 238 s | 3812 s |
+| 600k | C | 16 | 2343 | 67 s | 238 s | 4431 s |
+| 800k | A | 10 | 1678 | 38 s | 207 s | 3253 s |
+| 800k | B | 9 | 1591 | 41 s | 241 s | 3167 s |
+| 800k | E | 8 | 1484 | 38 s | 224 s | 3001 s |
+| 800k | C | 3 | 1030 | 39 s | 150 s | 3245 s |
+
+What the numbers show:
+- **The hold works mechanically.** 70 holds were placed and 59 were used (84%).
+  The idle cost was 47 slot-seconds in total.
+- **E is the best general setting.** Against A it cuts prefill time by 12–17%,
+  finishes all work 8–9% sooner, and keeps the mean wait equal or better.
+- **The hold alone (B) raises p95 wait.** Requests already queued wait behind
+  held slots. Deferring big new prompts (E) brings p95 back near A.
+- **The low gate (C) moves low work out of the busy period.** That is its
+  purpose: at 800k it is what removes most re-prefills (8 → 3, prefill −39%,
+  p95 −28% vs A). It does not shorten total time, because the low session's work
+  is pushed later.
+- **Extra hold guards did not help.** Capping holds per backend, or skipping the
+  hold while a request has waited 60–120 s, gave inconsistent results: one
+  setting helped and a neighbouring one hurt. With 11 sessions, small changes
+  cascade, so neither guard ships.
+
+Limits: this is a coarse model with 97 turns. Read the direction of each change
+from it, not the exact seconds.
+
+```
+python3 slot_hold_sim.py <ollamamq-activity.jsonl> 2026-12-10T07:10:00-08:00 \
+    2026-12-10T07:50:00-08:00 --kv 600000 800000 [--policies ABCDE] \
+    [--max-holds N] [--starve S]
+```

@@ -3,6 +3,50 @@
 All notable changes to this fork of [ollamaMQ](https://github.com/Chleba/ollamaMQ)
 since upstream `v0.5.0`.
 
+## v0.32.1 — 2026-12-10
+
+### Fixed
+
+- **A finished turn's slot no longer goes to another session while the agent runs its
+  tools.** Seen on production on 2026-12-10 (07:00–07:50 PST, one 4-slot backend,
+  ~8 agent sessions with 25k–235k-token contexts). In 14 of 17 large prefills, the slot
+  went to a new or cold request within 1 ms of another session's turn ending. That
+  session's next turn arrived 0.3–2 s later and waited 33–223 s. By then its KV cache was
+  gone, so it also paid a full 90–120 s re-prefill, and the cycle repeated.
+
+  The slot reservation used to only reorder requests already in the queue ("nobody ever
+  waits on an idle session"). Now a finished turn **holds its slot** for the session's
+  follow-up:
+  - **Window:** 1.5x the p80 of the session's last 20 pauses, clamped 1–10 s (5 s when
+    nothing has been measured yet). It ends the moment the follow-up dispatches.
+  - **Only when a follow-up is coming:** the prompt was at least 8k tokens, and the response
+    did not end with a plain `stop`. The proxy now reads `finish_reason` / `done_reason` /
+    `tool_calls` from the stream tail.
+  - **Why the cap is 10 s:** turn gaps were 68% under 1 s and 92% under 10 s. The rest
+    (builds, tests, a human) would idle a slot longer than the re-prefill it saves.
+  - The queue-priority window keeps its old 2–30 s range.
+- **Large first prompts wait behind cache-hot turns.** A request of 32k+ estimated tokens
+  from a conversation with no cache record goes after cache-hot turns, both between clients
+  and inside one client's queue. It waits for at most 16 dispatches.
+
+### Changed
+
+- **`low` sessions are gated as a whole.** Previously each low request could take any
+  momentarily free slot, so a low agent mid-cycle kept slipping in.
+  - **Admission:** a low session starts only when its backend averaged fewer than 2 busy
+    slots over the last 30 minutes, has fewer than 2 busy now, and the session was not
+    evicted in the last 30 minutes.
+  - **No hold:** a low session's slot is freed the moment its answer ends.
+  - **Eviction:** a waiting normal-or-above request evicts it. The current answer finishes,
+    and later requests stay parked until the gate opens again.
+  - **No aging:** low requests that belong to a session no longer age into `normal` after
+    30 minutes. Session-less `low` keeps the old aging.
+- **Metrics:** new counter `ollamamq_low_sessions_total{action="admitted"|"denied"|"evicted"}`.
+  `ollamamq_cache_scheduling_total` gains the actions `slot_held`, `hold_used`,
+  `hold_expired` and `new_deferred`.
+- **Simulator:** the replay is in `tests/sim/slot_hold_sim.py`, with results in
+  `tests/sim/RESULTS.md`.
+
 ## v0.32.0 — 2026-12-09
 
 ### Added

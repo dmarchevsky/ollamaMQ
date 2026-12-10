@@ -130,7 +130,13 @@ pub const AUDIT_BACKEND_DOWN_SECONDS: CounterDef = CounterDef {
 };
 pub const CACHE_SCHEDULING: CounterDef = CounterDef {
     name: "ollamamq_cache_scheduling_total",
-    help: "Cache-aware dispatch decisions: held_back = a conversation that recently missed the KV prefix cache gave way to a cache-hot one (bounded by a per-request yield budget); reserved_first = a session's own follow-up went ahead of other waiting users inside its slot-reservation window.",
+    help: "Cache-aware dispatch decisions: held_back = a conversation that recently missed the KV prefix cache gave way to a cache-hot one (bounded by a per-request yield budget); reserved_first = a session's own follow-up went ahead of other waiting users inside its slot-reservation window; slot_held = a finished turn kept its backend slot free for the session's follow-up; hold_used = the follow-up arrived and took its held slot; hold_expired = the hold ran out before the follow-up came; new_deferred = a large first prompt gave way to a cache-hot turn.",
+    labels: &["action"],
+};
+
+pub const LOW_SESSIONS: CounterDef = CounterDef {
+    name: "ollamamq_low_sessions_total",
+    help: "Low-priority session gate: admitted = a low session got the backend (it was quiet enough); denied = a low request was parked because the backend was too busy or the session was evicted recently; evicted = a waiting normal-or-above request evicted a running low session (it finishes its current answer, then waits).",
     labels: &["action"],
 };
 
@@ -187,6 +193,7 @@ const COUNTERS: &[&CounterDef] = &[
     &AFFINITY_DECISIONS,
     &CONTROL_OPS,
     &CACHE_SCHEDULING,
+    &LOW_SESSIONS,
     &AUDIT_SCANNED,
     &AUDIT_FLAGS,
     &AUDIT_DROPPED,
@@ -940,6 +947,69 @@ pub fn parse_usage(tail: &[u8]) -> Option<Usage> {
     None
 }
 
+/// How a response ended, as far as the scheduler cares: did the model ask the
+/// client to run tools (a follow-up request is coming in seconds) or did it
+/// finish its answer (the conversation now waits on a human)?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// `finish_reason: "tool_calls"`, or tool calls seen in the tail.
+    ToolCalls,
+    /// The answer is complete (`stop`, `length`, Ollama's `done_reason`) and
+    /// no tool call was seen.
+    Stop,
+}
+
+/// How the response whose body ends in `tail` finished — `None` when the tail
+/// carries no verdict (unknown is never treated as [`Finish::Stop`]).
+///
+/// OpenAI-style bodies and SSE chunks carry `choices[].finish_reason`;
+/// Ollama's native API carries `done_reason` and puts tool calls in
+/// `message.tool_calls`, so any non-empty `tool_calls` array in the tail also
+/// counts: some servers report `stop` on a turn that did call tools.
+pub fn parse_finish(tail: &[u8]) -> Option<Finish> {
+    let text = String::from_utf8_lossy(tail);
+    let mut reason: Option<String> = None;
+    let mut tools = false;
+    let has_tools = |o: Option<&serde_json::Value>| {
+        o.and_then(|m| m.get("tool_calls"))
+            .and_then(|t| t.as_array())
+            .is_some_and(|a| !a.is_empty())
+    };
+    let mut scan = |v: &serde_json::Value| {
+        if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+            for c in choices {
+                if let Some(r) = c.get("finish_reason").and_then(|r| r.as_str()) {
+                    reason = Some(r.to_string());
+                }
+                tools |= has_tools(c.get("delta")) || has_tools(c.get("message"));
+            }
+        }
+        if let Some(r) = v.get("done_reason").and_then(|r| r.as_str()) {
+            reason = Some(r.to_string());
+        }
+        tools |= has_tools(v.get("message"));
+    };
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
+        scan(&v);
+    } else {
+        for line in text.lines() {
+            let line = line.trim();
+            let json = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+            if json.is_empty() || json == "[DONE]" {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(json) {
+                scan(&v);
+            }
+        }
+    }
+    if tools || reason.as_deref() == Some("tool_calls") {
+        Some(Finish::ToolCalls)
+    } else {
+        reason.map(|_| Finish::Stop)
+    }
+}
+
 // ------------------------------------------------------------- live runs
 
 /// One request being served right now.
@@ -1107,6 +1177,29 @@ pub fn push_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_finish_reads_the_end_of_a_turn() {
+        // OpenAI / llama.cpp SSE: the verdict is in the last choice chunk.
+        let sse_tools = b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\ndata: [DONE]\n\n";
+        assert_eq!(parse_finish(sse_tools), Some(Finish::ToolCalls));
+        let sse_stop = b"data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}],\"timings\":{\"prompt_n\":5}}\n\ndata: [DONE]\n\n";
+        assert_eq!(parse_finish(sse_stop), Some(Finish::Stop));
+        // A server that says `stop` but did stream a tool call: tools win.
+        let mixed = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n\n";
+        assert_eq!(parse_finish(mixed), Some(Finish::ToolCalls));
+        // Non-streamed OpenAI body.
+        let body = br#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"length"}]}"#;
+        assert_eq!(parse_finish(body), Some(Finish::Stop));
+        // Ollama native NDJSON: tool calls in `message`, verdict in `done_reason`.
+        let ollama = b"{\"message\":{\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"name\":\"bash\"}}]},\"done\":false}\n{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+        assert_eq!(parse_finish(ollama), Some(Finish::ToolCalls));
+        let ollama_stop = b"{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n";
+        assert_eq!(parse_finish(ollama_stop), Some(Finish::Stop));
+        // Nothing to go on (cut tail, empty tool list): unknown, never Stop.
+        assert_eq!(parse_finish(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n"), None);
+        assert_eq!(parse_finish(b""), None);
+    }
 
     #[test]
     fn counters_and_histograms_render() {
